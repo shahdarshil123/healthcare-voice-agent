@@ -36,7 +36,8 @@ def as_sent(text):
     """How the current message looks when sent to the model: with its documents block and lookups attached."""
     return {
         "role": "user",
-        "content": add_documents_to_question(text, [], look_up_doctors(text), look_up_departments(text)),
+        "content": add_documents_to_question(text, [], doctor_facts=look_up_doctors(text),
+                                             department_facts=look_up_departments(text)),
     }
 
 
@@ -130,11 +131,12 @@ def test_chat_returns_retrieval_diagnostics(monkeypatch, fake_llm):
     ]
     assert result["sources"] == [{"title": "Cancellation Policy", "section": "Fees"}]
     assert set(result["timings"]) == {"search_seconds", "lookup_seconds", "llm_seconds", "total_seconds"}
-    assert result["lookups"] == {"doctors": 0, "departments": 0, "availability": 0}
+    assert result["lookups"] == {"doctors": 0, "departments": 0, "availability": 0, "patient": 0}
 
 
 def test_chat_attaches_availability_facts(monkeypatch, fake_llm):
-    monkeypatch.setattr(assistant, "availability_facts_for", lambda text, conversation_id: ["08:00 IS free."])
+    monkeypatch.setattr(assistant, "availability_facts_for",
+                        lambda text, conversation_id, owner=None: ["08:00 IS free."])
     client.post("/api/chat", json={"message": "Is Dr. Patel free on Monday at 8?"})
 
     sent = fake_llm.received[0][-1]["content"]
@@ -232,7 +234,7 @@ def test_lookup_blocks_are_only_added_when_there_is_something_to_say():
     plain = add_documents_to_question("Hello", [])
     assert "<doctor_lookup>" not in plain and "<department_lookup>" not in plain
 
-    full = add_documents_to_question("Hi", [], ["doctor fact"], ["department fact"])
+    full = add_documents_to_question("Hi", [], doctor_facts=["doctor fact"], department_facts=["department fact"])
     assert full.index("<doctor_lookup>") < full.index("<department_lookup>") < full.index("Question: Hi")
 
 

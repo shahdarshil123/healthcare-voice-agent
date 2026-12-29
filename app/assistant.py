@@ -32,12 +32,12 @@ def seconds_since(start: float) -> float:
 booking_database = session_factory
 
 
-def availability_facts_for(text: str, conversation_id: str) -> list[str]:
+def availability_facts_for(text: str, conversation_id: str, owner: int | None = None) -> list[str]:
     """Real free times for the doctor and day asked about (read-only).
 
     If the booking database is down, the chat still works, just without availability facts.
     """
-    earlier = [m["content"] for m in get_history(conversation_id) if m["role"] == "user"]
+    earlier = [m["content"] for m in get_history(conversation_id, owner) if m["role"] == "user"]
     try:
         with booking_database() as session:
             return look_up_availability(session, text, earlier)
@@ -46,8 +46,13 @@ def availability_facts_for(text: str, conversation_id: str) -> list[str]:
         return []
 
 
-def answer(conversation_id: str, text: str) -> dict:
-    """Answer the user's message from the hospital documents and lookups, and remember the turn."""
+def answer(conversation_id: str, text: str, *, owner: int | None = None,
+           patient_facts: list[str] | None = None) -> dict:
+    """Answer the user's message from the hospital documents and lookups, and remember the turn.
+
+    owner: the signed-in user's ID (None if not signed in): whose conversation this is.
+    patient_facts: the signed-in patient's own record as sentences (app/patient_context.py), or None.
+    """
     start = time.perf_counter()
 
     # 1. Find the document excerpts relevant to this message.
@@ -64,16 +69,18 @@ def answer(conversation_id: str, text: str) -> dict:
     lookup_start = time.perf_counter()
     doctor_facts = look_up_doctors(text)
     department_facts = look_up_departments(text)
-    availability_facts = availability_facts_for(text, conversation_id)
+    availability_facts = availability_facts_for(text, conversation_id, owner)
     lookup_seconds = seconds_since(lookup_start)
 
     # 3. Send the conversation so far, plus this message with its excerpts and lookups attached, to the model.
     question_with_documents = {
         "role": "user",
-        "content": add_documents_to_question(text, sources, doctor_facts, department_facts, availability_facts),
+        "content": add_documents_to_question(
+            text, sources, doctor_facts=doctor_facts, department_facts=department_facts,
+            availability_facts=availability_facts, patient_facts=patient_facts),
     }
     try:
-        result = chat(get_history(conversation_id) + [question_with_documents])
+        result = chat(get_history(conversation_id, owner) + [question_with_documents])
     except LLMError as error:
         logger.warning(json.dumps({"event": "llm_failed", "conversation_id": conversation_id,
                                     "reason": str(error)}))
@@ -84,6 +91,7 @@ def answer(conversation_id: str, text: str) -> dict:
         conversation_id,
         {"role": "user", "content": text},
         {"role": "assistant", "content": result["reply"]},
+        owner,
     )
 
     result["sources"] = [{"title": source.title, "section": source.section} for source in sources]
@@ -92,7 +100,7 @@ def answer(conversation_id: str, text: str) -> dict:
         {"chunk_id": source.chunk_id, "doc_id": source.doc_id, "distance": source.distance} for source in sources
     ]
     result["lookups"] = {"doctors": len(doctor_facts), "departments": len(department_facts),
-                         "availability": len(availability_facts)}
+                         "availability": len(availability_facts), "patient": len(patient_facts or [])}
     # The verified facts the model was given, for debugging ("why did it say 14:15?") and for the answer
     # evaluation's fact checker. They contain hospital data and free times only, never patient data.
     result["facts"] = doctor_facts + department_facts + availability_facts

@@ -22,6 +22,7 @@ from app.appointments import (
     get_doctor_availability,
 )
 from app.clinic import CLINIC, WEEKDAYS
+from app.config import settings
 from app.departments import resolve_departments
 from app.doctors import DEPARTMENT_NAMES, find_mentions, resolve_name
 
@@ -48,8 +49,11 @@ EARLIER_MESSAGES_TO_CHECK = 4
 
 
 def current_time() -> datetime:
-    """Now, in hospital time. CAREVOICE_NOW (e.g. "2026-10-20T12:00") fixes it for tests and evaluations."""
-    fixed = os.environ.get("CAREVOICE_NOW")
+    """Now, in hospital time. CAREVOICE_NOW (e.g. "2026-10-20T12:00") freezes it, for tests, evaluations and demos.
+
+    An environment variable wins (tests set one); otherwise the value from .env (settings.now) is used.
+    """
+    fixed = os.environ.get("CAREVOICE_NOW") or settings.now
     if fixed:
         return datetime.fromisoformat(fixed).replace(tzinfo=HOSPITAL_TIME_ZONE)
     return datetime.now(HOSPITAL_TIME_ZONE)

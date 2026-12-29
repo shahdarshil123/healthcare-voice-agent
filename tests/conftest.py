@@ -40,7 +40,7 @@ def no_documents(monkeypatch):
 @pytest.fixture
 def no_availability(monkeypatch):
     """Replace the availability lookup (which reads the booking database) with one that finds nothing."""
-    monkeypatch.setattr(assistant, "availability_facts_for", lambda text, conversation_id: [])
+    monkeypatch.setattr(assistant, "availability_facts_for", lambda text, conversation_id, owner=None: [])
 
 
 @dataclass

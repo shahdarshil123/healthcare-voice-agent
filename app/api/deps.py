@@ -45,6 +45,18 @@ def get_current_user(db: Database,
         raise NotAuthenticated(str(error), headers={"WWW-Authenticate": "Bearer"}) from error
 
 
+def get_optional_user(db: Database,
+                      credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]) -> User | None:
+    """For endpoints open to everyone that do more for signed-in users (the assistant).
+
+    No token: None (a visitor). A token that's expired or revoked: 401, so the web page renews it and retries,
+    rather than quietly treating a signed-in patient as a stranger.
+    """
+    if credentials is None:
+        return None
+    return get_current_user(db, credentials)
+
+
 def require_role(*roles: str):
     """A dependency that lets only these roles through."""
 
@@ -59,6 +71,7 @@ def require_role(*roles: str):
 
 # Use these as endpoint parameter types:
 CurrentUser = Annotated[User, Depends(get_current_user)]  # any logged-in user
+OptionalUser = Annotated[User | None, Depends(get_optional_user)]  # a logged-in user, or None for a visitor
 PatientUser = Annotated[User, Depends(require_role("patient"))]
 StaffUser = Annotated[User, Depends(require_role("staff", "admin"))]  # admins can do everything staff can
 AdminUser = Annotated[User, Depends(require_role("admin"))]

@@ -44,6 +44,10 @@ class Settings(BaseSettings):
 
     log_level: str = "INFO"
 
+    # Freeze "now" at a moment (e.g. "2026-10-20T12:00", hospital time) to match the synthetic data, whose
+    # appointments are in October-November 2026. Empty: the real clock. Login lifetimes always use the real clock.
+    now: str = ""
+
     @property
     def is_development(self) -> bool:
         return self.environment == "development"
