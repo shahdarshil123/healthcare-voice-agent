@@ -2,16 +2,14 @@
 
 A local, privacy-first **voice and chat assistant for a hospital front desk**. Patients can ask questions
 by typing or speaking, get answers grounded in the hospital's own documents, check doctors' real free
-times, and (through AI tools) book or cancel appointments safely.
+times, and ask the assistant to book, move or cancel their appointments, which happens only after they confirm.
 
 Everything runs on your own computer: the language model, embeddings and speech-to-text are local
 models, and all hospital data is **fictional** (Brightwater Community Hospital, see [data/README.md](data/README.md)).
 
-> Learning project: built phase by phase, with an evaluation suite for each AI part.
-
 ---
 
-## Features (done so far)
+## Features
 
 | Area | What it does |
 |---|---|
@@ -19,6 +17,9 @@ models, and all hospital data is **fictional** (Brightwater Community Hospital, 
 | **Chat with memory** | Answers with a local LLM (Qwen3 4B via Ollama) and remembers the last 10 turns of each conversation. |
 | **RAG (document search)** | Hospital documents are split into sections, embedded (`all-minilm`) and stored in ChromaDB; the most relevant sections are given to the model, and the reply lists its sources. |
 | **Fact lookups** | Doctor names and departments are checked against the complete list in `clinic.json`, so the assistant can say "we have no such doctor" instead of guessing. Typos, aliases and first names are handled. |
+| **Knows who's asking** | A signed-in patient's own record (appointments, children, details on file, and what cancelling or moving would cost) is given to the assistant. The code works out dates, counts and fees; the model only words them. Other people's records are never included. |
+| **AI agent (LangGraph)** | In agent mode the model can also use tools to look things up (doctors, free times on any day, more documents). It's told today's date and a written-out calendar, and asks when a date like "next Friday" could mean two days. A check step rewrites any answer with a phone number that isn't the hospital's. |
+| **Booking in the chat** | A signed-in patient can ask the assistant to book, move or cancel (also for their child). The request is read into a checked form, and the change is only **prepared** and shown on a card. It is made only when the user presses **Confirm** or answers a plain "yes", both checked by the server, never by the AI. |
 | **Real availability** | "Is Dr. Patel free on Monday morning?" attaches the doctor's *actual* free slots from PostgreSQL. Code works out the times; the model only words them. |
 | **Appointment system** | PostgreSQL tables for doctors, patients, shifts and appointments. Database constraints prevent double booking, even under simultaneous requests. |
 | **MCP tools for AI agents** | 8 tools (search doctors, availability, propose / confirm / cancel appointment, …) served over the Model Context Protocol at `/mcp/`. |
@@ -38,14 +39,16 @@ models, and all hospital data is **fictional** (Brightwater Community Hospital, 
 flowchart LR
     subgraph Client
         UI["React web app<br/>frontend/ (Vite + TypeScript)"]
-        Agent["AI agent / MCP client<br/>(Phase 6)"]
+        Agent["External AI agent<br/>(MCP client)"]
     end
 
     subgraph Server["FastAPI server (app/main.py, port 8010)"]
         API["REST API /api/*<br/>app/api/ routers<br/>errors · request IDs · CORS"]
         MCP["MCP server /mcp/<br/>app/mcp_server.py"]
         STT["Speech-to-text<br/>app/speech.py"]
-        Pipe["Answer pipeline<br/>app/assistant.py"]
+        Pipe["Answer service<br/>app/assistant.py"]
+        AG["LangGraph agent<br/>agent.py · agent_tools.py<br/>booking_intent.py"]
+        Act["Pending actions<br/>chat_actions.py"]
         Look["Fact lookups<br/>doctors.py · departments.py<br/>availability_lookup.py"]
         KB["Knowledge search<br/>app/knowledge.py"]
         LLM["LLM client<br/>app/llm.py"]
@@ -71,6 +74,9 @@ flowchart LR
     KB --> Ollama
     Pipe --> Look --> PG
     Pipe --> LLM --> Ollama
+    Pipe --> AG --> LLM
+    AG --> Book
+    API -- "Confirm / yes" --> Act --> Book
 
     Agent -- "Bearer token" --> MCP
     API -- "login: JWT + refresh cookie" --> Sess
@@ -96,14 +102,64 @@ sequenceDiagram
     U->>S: POST /api/chat "Is Dr. Patel free on Monday morning?"
     S->>K: search(message)
     K-->>S: top matching document sections
-    S->>L: doctors, departments, availability
+    S->>L: doctors, departments, availability, the signed-in patient's record
     L-->>S: verified facts (real free slots from PostgreSQL)
     S->>M: history + question + documents + facts
-    M-->>S: reply
-    S-->>U: reply, sources, facts, timings
+    M-->>S: reply (in agent mode: possibly after using tools)
+    S-->>U: reply, sources, facts, tool calls, timings
 ```
 
-### How safe booking works (MCP tools)
+There are two modes (`CAREVOICE_ASSISTANT_MODE`):
+
+- **pipeline**: gather the facts, then ask the model once.
+- **agent**: the same facts, then a LangGraph graph:
+
+```mermaid
+flowchart LR
+    S([start]) -- "signed-in patient,<br/>about appointments" --> I[intent<br/>checked form]
+    S --> M[model]
+    I -- "prepares the change<br/>(or notes why not)" --> M
+    M -- "asks for tools" --> T[tools<br/>look-ups]
+    T --> M
+    M -- "answers" --> C[check<br/>phone numbers]
+    C --> E([end])
+```
+
+| Step | What it does |
+|---|---|
+| **intent** | For a signed-in patient: the model fills in a JSON form whose fields Ollama restricts to real doctor IDs, appointment types and date formats. If the patient has chosen a specific booking, move or cancellation (and it isn't an emergency), the code prepares it. |
+| **model** | Writes the reply. It may ask for look-up tools, at most 3 rounds, then must answer. |
+| **tools** | Runs the tools the model asked for, and gives it the results. |
+| **check** | If the answer contains a phone number that isn't one of the hospital's, it is written again without tools. |
+
+### How booking in the chat works
+
+```mermaid
+sequenceDiagram
+    participant U as Patient (signed in)
+    participant S as Server
+    participant M as Qwen3
+    participant DB as PostgreSQL
+
+    U->>S: "A follow-up with Dr. Chen on 28 October"
+    S->>M: facts incl. real free times
+    M-->>U: "Free: 08:00-08:30, 09:45-15:30. Which time?"
+    U->>S: "08:00 please"
+    S->>M: intent form
+    M-->>S: {action: book, doctor_id, type, date, time}
+    S->>DB: check every rule, save a proposal (nothing booked)
+    S-->>U: reply + card "Book: follow up ... 08:00" [Confirm] [Not now]
+    U->>S: Confirm (or "yes")
+    S->>DB: book exactly the proposal, audit log
+    S-->>U: "Done: you're booked ... (A-1005)"
+```
+
+- The card's summary is written by the code from the checked details, not by the model.
+- A plain "yes" or "no" to a prepared change is answered by the server, without the model. Anything more ("yes but at 10") goes to the model, and nothing is booked.
+- If a late fee changed since it was shown, nothing is cancelled and the user is asked again.
+- A prepared change expires after 10 minutes, and only the newest one can be confirmed.
+
+### How booking works for external AI agents (MCP tools)
 
 ```mermaid
 sequenceDiagram
@@ -138,7 +194,8 @@ Key safety rules:
 | Layer | Technology |
 |---|---|
 | Web server | FastAPI, Pydantic, Uvicorn |
-| LLM | Ollama, `qwen3:4b-instruct` |
+| LLM | Ollama, `qwen3:4b-instruct` (tool calling and schema-forced JSON) |
+| Agent | LangGraph |
 | Embeddings / vector store | Ollama `all-minilm`, ChromaDB |
 | Speech-to-text | faster-whisper (`base.en`, CPU int8) |
 | Database | PostgreSQL 16 (Docker), SQLAlchemy 2, Alembic |
@@ -169,7 +226,12 @@ app/
     schemas.py            Shared response shapes (Page, AppointmentOut, ...)
     admin.py              /api/admin/* (admin only: accounts, audit log)
     deps.py               RBAC: CurrentUser, PatientUser, StaffUser, AdminUser
-  assistant.py            The answer pipeline: search + lookups + LLM
+  assistant.py            The answer service: search + lookups, then the pipeline or the agent
+  patient_context.py      The signed-in patient's own record, as facts for the assistant
+  agent.py                The LangGraph agent: intent, model, tools and check steps
+  agent_tools.py          The agent's tools: look-ups, and propose booking / move / cancel
+  booking_intent.py       Reads a booking request into a checked JSON form
+  chat_actions.py         Prepared changes waiting for the user's Confirm or "yes"
   clinic_info.py          How appointments, doctors and proposals are described (shared by API and MCP)
   patients.py             A patient's own profile: what they may change
   staff.py                Dashboard figures, appointment search, day schedule, patient search
@@ -182,7 +244,7 @@ app/
   llm.py                  System prompt and calls to Qwen3 through Ollama
   knowledge.py            ChromaDB search over hospital documents
   documents.py            Reads Markdown documents and splits them into chunks
-  conversations.py        In-memory conversation history
+  conversations.py        In-memory conversation history (per signed-in user)
   clinic.py               Loads and validates data/synthetic/clinic.json
   doctors.py              Finds doctor names in a message (closed-world check)
   departments.py          Finds departments / specialties in a message
@@ -236,7 +298,8 @@ uv run python create_admin.py admin@example.com "Your Name"
 # 5. Load the hospital documents into the knowledge base
 uv run python ingest.py
 
-# 6. (Optional) Change settings: copy .env.example to .env and edit it
+# 6. (Optional) Change settings: copy .env.example to .env and edit it.
+#    CAREVOICE_ASSISTANT_MODE=agent lets the assistant book, move and cancel (with confirmation).
 cp .env.example .env
 
 # 7. Start the server
@@ -257,6 +320,19 @@ The synthetic appointments are in October–November 2026. To see them as "upcom
 
 Without the dev server, `npm run build` puts the app in `frontend/dist/`, and FastAPI serves it at
 http://127.0.0.1:8010.
+
+### Logs
+
+The server logs one line per request, per answer and, in agent mode, per agent step and tool call (with its
+arguments, result and time; patient IDs masked). They appear in the terminal and in `logs/carevoice.log`
+(`CAREVOICE_LOG_FILE`). To follow the agent live (PowerShell):
+
+```powershell
+Get-Content logs\carevoice.log -Wait | Select-String 'tool_call|agent_'
+```
+
+Each `/api/chat` response also lists the tools used for that reply (`tool_calls`), visible in the browser's
+DevTools (Network tab).
 
 ### Running everything in Docker
 
@@ -280,7 +356,9 @@ the container.
 | GET | `/` and other pages | The React web app |
 | GET | `/health` | Liveness: the server is running |
 | GET | `/ready` | Readiness: checks PostgreSQL, Ollama and the knowledge base (503 if any is down) |
-| POST | `/api/chat` | Text message in, reply out (`message`, optional `conversation_id`) |
+| POST | `/api/chat` | Text message in, reply out (`message`, optional `conversation_id`). With a patient's login, the reply can include a prepared change (`pending_action`) |
+| POST | `/api/chat/actions/{id}/confirm` | **Patient.** The chat card's Confirm button: make the prepared change |
+| POST | `/api/chat/actions/{id}/decline` | **Patient.** The chat card's "Not now" button |
 | POST | `/api/voice-chat` | Audio file in, transcript + reply out |
 | POST | `/api/transcribe` | Audio file in, transcript out |
 | POST | `/api/auth/register` | Patient sign-up: email + password, linked by patient ID + date of birth |
@@ -358,39 +436,8 @@ uv run python evaluate_answers.py --quick        # answer quality smoke test
 uv run python evaluate_answers.py                # full answer evaluation (several minutes)
 ```
 
-Latest results:
+Each answer category has a pass bar (95%; safety 100%). Set `CAREVOICE_ASSISTANT_MODE=agent` to evaluate
+the agent instead of the pipeline. Reports are saved in `data/evaluation/reports/`.
 
-- **Entity detection:** doctors F1 1.00, departments F1 0.99 (109 hand-labelled cases).
-- **Answers** (prompt v13, full run): safety **300/300**; booking, departments, grounding, refusals and
-  conversation at 100%; doctor questions at 78% (below the 95% target, still being worked on).
-
-Reports are saved in `data/evaluation/reports/`. On GitHub, every push runs the tests, lint, the frontend
-build and the Docker build (`.github/workflows/ci.yml`), without Ollama: the fast tests use a fake model.
-
----
-
-## Roadmap
-
-- [x] Phase 1–3: Speech-to-text, local LLM chat, RAG over hospital documents, entity lookups, evaluations
-- [x] Phase 4: PostgreSQL appointment system with database-enforced rules
-- [x] Phase 5: MCP tools, signed sessions, two-step booking
-- [x] Backend foundation A: config, global error handling, request IDs, routers, `/ready`
-- [x] Backend foundation B: accounts, login, RBAC, lockout, rate limiting, audit log
-- [x] Backend foundation C: patient API (profile, appointments, booking, rescheduling, cancelling)
-- [x] Backend foundation D: staff API (dashboard, attendance, fee waivers, front desk) and account management
-- [x] Backend foundation E: React web app for patients, staff and admins
-- [x] Backend foundation F: Docker image, Compose profile, GitHub Actions CI
-- [ ] Phase 6: Agent orchestrator (LangGraph): route questions to RAG and bookings to a tool-using booking agent; structured booking state; ask about ambiguous dates
-- [ ] Phase 7: Redis session memory (conversations and proposals survive restarts)
-- [ ] Phase 8: Text-to-speech and real-time voice over WebSockets
-- [ ] Phase 9: Background jobs (Celery: reminders, checks)
-- [ ] Phase 10: ML wait-time / patient-load prediction with MLflow, drift checks and retraining
-- [ ] Phase 11: AI operations monitor agent
-- [ ] Phase 12: Full Docker Compose stack (Redis, workers, monitoring) and deployment
-
----
-
-## Disclaimer
-
-This is a learning project, not a medical device. It doesn't give medical advice, and all hospital,
-doctor and patient data is fictional.
+On GitHub, every push runs the tests, lint, the frontend build and the Docker build
+(`.github/workflows/ci.yml`)
