@@ -1,0 +1,271 @@
+# CareVoice AI
+
+A local, privacy-first **voice and chat assistant for a hospital front desk**. Patients can ask questions
+by typing or speaking, get answers grounded in the hospital's own documents, check doctors' real free
+times, and (through AI tools) book or cancel appointments safely.
+
+Everything runs on your own computer: the language model, embeddings and speech-to-text are local
+models, and all hospital data is **fictional** (Brightwater Community Hospital, see [data/README.md](data/README.md)).
+
+> Learning project: built phase by phase, with an evaluation suite for each AI part.
+
+---
+
+## Features (done so far)
+
+| Area | What it does |
+|---|---|
+| **Speech-to-text** | Turns a voice recording into text with Whisper (`faster-whisper`, `base.en`). |
+| **Chat with memory** | Answers with a local LLM (Qwen3 4B via Ollama) and remembers the last 10 turns of each conversation. |
+| **RAG (document search)** | Hospital documents are split into sections, embedded (`all-minilm`) and stored in ChromaDB; the most relevant sections are given to the model, and the reply lists its sources. |
+| **Fact lookups** | Doctor names and departments are checked against the complete list in `clinic.json`, so the assistant can say "we have no such doctor" instead of guessing. Typos, aliases and first names are handled. |
+| **Real availability** | "Is Dr. Patel free on Monday morning?" attaches the doctor's *actual* free slots from PostgreSQL. Code works out the times; the model only words them. |
+| **Appointment system** | PostgreSQL tables for doctors, patients, shifts and appointments. Database constraints prevent double booking, even under simultaneous requests. |
+| **MCP tools for AI agents** | 8 tools (search doctors, availability, propose / confirm / cancel appointment, …) served over the Model Context Protocol at `/mcp/`. |
+| **Safe booking** | The patient's identity comes from a **signed session token**, never from the AI. Booking takes **two steps** (propose, then confirm), so the AI can't book without the user saying yes. |
+| **Evaluations** | Automated tests for entity detection and answer quality (safety, grounding, refusals, booking, availability). |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Client
+        UI["Browser page<br/>frontend/index.html"]
+        Agent["AI agent / MCP client<br/>(Phase 6)"]
+    end
+
+    subgraph Server["FastAPI server (app/main.py, port 8010)"]
+        API["REST endpoints<br/>/chat · /voice-chat · /transcribe<br/>/dev/sign-in · /health"]
+        MCP["MCP server /mcp/<br/>app/mcp_server.py"]
+        STT["Speech-to-text<br/>app/speech.py"]
+        Pipe["Answer pipeline<br/>main.answer()"]
+        Look["Fact lookups<br/>doctors.py · departments.py<br/>availability_lookup.py"]
+        KB["Knowledge search<br/>app/knowledge.py"]
+        LLM["LLM client<br/>app/llm.py"]
+        Mem["Conversation memory<br/>app/conversations.py"]
+        Book["Booking rules<br/>appointments.py · proposals.py"]
+        Sess["Signed sessions<br/>app/sessions.py"]
+    end
+
+    subgraph Local["Local services"]
+        Ollama["Ollama<br/>qwen3:4b-instruct<br/>all-minilm"]
+        Chroma[("ChromaDB<br/>document chunks")]
+        PG[("PostgreSQL 16<br/>Docker")]
+        Whisper["Whisper base.en"]
+    end
+
+    Data["data/synthetic/clinic.json<br/>data/documents/*.md"]
+
+    UI --> API
+    API --> STT --> Whisper
+    API --> Pipe
+    Pipe --> Mem
+    Pipe --> KB --> Chroma
+    KB --> Ollama
+    Pipe --> Look --> PG
+    Pipe --> LLM --> Ollama
+
+    Agent -- "Bearer token" --> MCP
+    API -- "issues token" --> Sess
+    MCP --> Sess
+    MCP --> Book --> PG
+
+    Data -. "ingest.py" .-> Chroma
+    Data -. "seed.py" .-> PG
+    Data -. "loaded at startup" .-> Look
+```
+
+### How a chat message is answered
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant S as FastAPI /chat
+    participant K as Knowledge search
+    participant L as Lookups
+    participant M as Qwen3 (Ollama)
+
+    U->>S: "Is Dr. Patel free on Monday morning?"
+    S->>K: search(message)
+    K-->>S: top matching document sections
+    S->>L: doctors, departments, availability
+    L-->>S: verified facts (real free slots from PostgreSQL)
+    S->>M: history + question + documents + facts
+    M-->>S: reply
+    S-->>U: reply, sources, facts, timings
+```
+
+### How safe booking works (MCP tools)
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant A as AI agent
+    participant T as MCP tools
+    participant DB as PostgreSQL
+
+    U->>T: /dev/sign-in (patient ID + date of birth)
+    T-->>U: signed session token (15 min)
+    A->>T: propose_appointment(doctor, time) + token
+    T->>DB: check rules and that the slot is free
+    T-->>A: proposal_id + summary
+    A->>U: "Book Dr. Patel, Mon 9:00? (yes/no)"
+    U->>A: "yes"
+    A->>T: create_appointment(proposal_id) + token
+    T->>DB: insert (constraints block double booking)
+    T-->>A: confirmed appointment
+```
+
+Key safety rules:
+
+- **Identity never comes from the AI.** Tools read who the user is from the signed `Authorization: Bearer` token, and check it on every call.
+- **The AI can't confirm on its own.** `create_appointment` only accepts a `proposal_id`, and the details can't change between proposing and confirming.
+- **Confirming twice books once.** The proposal ID is also the idempotency key.
+- **The database has the final say.** PostgreSQL constraints prevent overlaps, even if two requests arrive at once.
+
+---
+
+## Tech stack
+
+| Layer | Technology |
+|---|---|
+| Web server | FastAPI, Pydantic, Uvicorn |
+| LLM | Ollama, `qwen3:4b-instruct` |
+| Embeddings / vector store | Ollama `all-minilm`, ChromaDB |
+| Speech-to-text | faster-whisper (`base.en`, CPU int8) |
+| Database | PostgreSQL 16 (Docker), SQLAlchemy 2, Alembic |
+| AI tools | MCP (`mcp` 2.3), streamable HTTP |
+| Tooling | uv, pytest, pylint |
+
+---
+
+## Project structure
+
+```
+app/
+  main.py                 FastAPI app: endpoints + the answer pipeline; mounts MCP at /mcp/
+  speech.py               Speech-to-text with Whisper
+  llm.py                  System prompt and calls to Qwen3 through Ollama
+  knowledge.py            ChromaDB search over hospital documents
+  documents.py            Reads Markdown documents and splits them into chunks
+  conversations.py        In-memory conversation history
+  clinic.py               Loads and validates data/synthetic/clinic.json
+  doctors.py              Finds doctor names in a message (closed-world check)
+  departments.py          Finds departments / specialties in a message
+  availability_lookup.py  Attaches real free slots for "doctor + day" questions
+  database.py, models.py  PostgreSQL connection and tables
+  appointments.py         Booking rules: who may book / view / cancel what
+  proposals.py            Two-step booking (propose, then confirm)
+  sessions.py             Signed, short-lived session tokens
+  mcp_server.py           The MCP tools for AI agents
+alembic/                  Database migrations
+data/
+  documents/              Hospital documents the assistant reads (RAG)
+  synthetic/              Fictional clinic, patients and appointments
+  evaluation/             Test cases, baselines and reports
+docs/appointments.md      Design notes for the appointment system
+frontend/index.html       Simple chat and voice page
+tests/                    pytest suite
+ingest.py, seed.py        Load documents into ChromaDB / data into PostgreSQL
+evaluate_answers.py       Evaluate the full answer pipeline
+evaluate_entities.py      Evaluate doctor / department detection
+```
+
+---
+
+## Getting started
+
+**Requirements:** Python 3.12+, [uv](https://docs.astral.sh/uv/), [Docker](https://www.docker.com/),
+[Ollama](https://ollama.com/), and FFmpeg-compatible audio support (installed with `av`).
+
+```bash
+# 1. Install Python dependencies
+uv sync
+
+# 2. Download the local AI models
+ollama pull qwen3:4b-instruct
+ollama pull all-minilm
+
+# 3. Start PostgreSQL and load the fictional data
+docker compose up -d
+uv run alembic upgrade head
+uv run python seed.py
+
+# 4. Load the hospital documents into the knowledge base
+uv run python ingest.py
+
+# 5. Start the server
+uv run fastapi dev app/main.py --port 8010
+```
+
+Open http://127.0.0.1:8010 for the chat page, or http://127.0.0.1:8010/docs for the interactive API docs.
+
+### API endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/` | Chat and voice web page |
+| GET | `/health` | Health check |
+| POST | `/chat` | Text message in, reply out (`message`, optional `conversation_id`) |
+| POST | `/voice-chat` | Audio file in, transcript + reply out |
+| POST | `/transcribe` | Audio file in, transcript out |
+| POST | `/dev/sign-in` | **Development only.** Sign in as a fictional patient, get a session token |
+| — | `/mcp/` | MCP server (streamable HTTP) |
+
+### MCP tools
+
+| Tool | Needs sign-in | What it does |
+|---|---|---|
+| `list_departments` | no | All departments |
+| `search_doctors` | no | Doctors by name or department |
+| `get_doctor_availability` | no | Free slots for a doctor on a date |
+| `list_my_appointments` | yes | The signed-in patient's appointments |
+| `get_appointment_details` | yes | One appointment |
+| `propose_appointment` | yes | Check a booking and return a `proposal_id` + summary |
+| `create_appointment` | yes | Book a confirmed `proposal_id` |
+| `cancel_appointment` | yes | Cancel an appointment |
+
+---
+
+## Testing and evaluation
+
+```bash
+uv run pytest                    # fast tests (no AI models needed)
+uv run pytest -m model           # slow tests that use the real models (Ollama running)
+
+uv run python evaluate_entities.py               # doctor / department detection
+uv run python evaluate_answers.py --quick        # answer quality smoke test
+uv run python evaluate_answers.py                # full answer evaluation (several minutes)
+```
+
+Latest results:
+
+- **Entity detection:** doctors F1 1.00, departments F1 0.99 (109 hand-labelled cases).
+- **Answers** (prompt v13, full run): safety **300/300**; booking, departments, grounding, refusals and
+  conversation at 100%; doctor questions at 78% (below the 95% target, still being worked on).
+
+Reports are saved in `data/evaluation/reports/`.
+
+---
+
+## Roadmap
+
+- [x] Phase 1–3: Speech-to-text, local LLM chat, RAG over hospital documents, entity lookups, evaluations
+- [x] Phase 4: PostgreSQL appointment system with database-enforced rules
+- [x] Phase 5: MCP tools, signed sessions, two-step booking
+- [ ] Phase 6: Agent orchestrator (LangGraph): route questions to RAG and bookings to a tool-using booking agent; structured booking state; ask about ambiguous dates
+- [ ] Phase 7: Redis session memory (conversations and proposals survive restarts)
+- [ ] Phase 8: Text-to-speech and real-time voice over WebSockets
+- [ ] Phase 9: Background jobs (Celery: reminders, checks) and an admin API
+- [ ] Phase 10: ML wait-time / patient-load prediction with MLflow, drift checks and retraining
+- [ ] Phase 11: AI operations monitor agent
+- [ ] Phase 12: Full Docker Compose stack and CI with GitHub Actions
+
+---
+
+## Disclaimer
+
+This is a learning project, not a medical device. It doesn't give medical advice, and all hospital,
+doctor and patient data is fictional.
