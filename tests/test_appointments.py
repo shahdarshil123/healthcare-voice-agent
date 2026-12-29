@@ -148,6 +148,11 @@ def test_simultaneous_requests_for_one_slot_produce_exactly_one_booking(db_engin
             except AppointmentError as error:
                 session.rollback()
                 outcomes.append(error.code)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                # Anything unexpected (e.g. a lost database connection) is recorded by name, so a failure says
+                # what happened instead of becoming an unreadable thread warning.
+                session.rollback()
+                outcomes.append(f"unexpected {type(error).__name__}: {error}")
 
     threads = [threading.Thread(target=request, args=(patient_id,)) for patient_id in requests]
     for thread in threads:
@@ -155,9 +160,9 @@ def test_simultaneous_requests_for_one_slot_produce_exactly_one_booking(db_engin
     for thread in threads:
         thread.join(timeout=60)
     try:
-        assert len(outcomes) == 20
-        assert outcomes.count("booked") == 1
-        assert set(outcomes) == {"booked", "slot_unavailable"}
+        assert len(outcomes) == 20, outcomes
+        assert outcomes.count("booked") == 1, outcomes
+        assert set(outcomes) == {"booked", "slot_unavailable"}, outcomes
     finally:  # this test commits for real, so clean up after itself
         with session_factory.begin() as session:
             session.execute(delete(Appointment).where(Appointment.doctor_id == "dr-olivia-hart",

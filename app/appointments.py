@@ -1,7 +1,8 @@
 """Booking, viewing, and cancelling appointments: the business rules, on top of the database's guarantees.
 
 Who may do what: every function takes an Actor, the person making the request. An Actor can only be created
-by authenticate(), so knowing someone's patient ID is never enough. An actor may act for themselves, or for a
+by authenticate() (patient ID + date of birth) or actor_from_token() (a session token the server signed after
+authenticate()), so knowing someone's patient ID is never enough. An actor may act for themselves, or for a
 patient they are the guardian of while that patient is under 18.
 
 Where rules live (see docs/appointments.md):
@@ -24,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.clinic import CLINIC
 from app.models import Appointment, AppointmentType, Department, Doctor, DoctorShift, Patient, appointment_number
+from app.sessions import issue_token, read_token
 
 HOSPITAL_TIME_ZONE = ZoneInfo(CLINIC["hospital"]["time_zone"])
 POLICIES = CLINIC["policies"]
@@ -87,7 +89,7 @@ class InvalidTransition(AppointmentError):
 
 # ---------- Who is asking ----------
 
-_PROOF = object()  # private: only authenticate() has it, so only authenticate() can create an Actor
+_PROOF = object()  # private: only authenticate() and actor_from_token() use it, so only they can create an Actor
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,20 @@ def authenticate(session: Session, patient_id: str, date_of_birth: date) -> Acto
         # The same message either way, so a caller can't discover which patient IDs exist.
         raise AuthenticationFailed("The patient ID and date of birth don't match our records.")
     return Actor(patient_id=patient.id, verified_by="patient_id+date_of_birth", _proof=_PROOF)
+
+
+def start_session(session: Session, patient_id: str, date_of_birth: date, now: datetime) -> str:
+    """Sign in: verify identity, then issue a short-lived session token (app/sessions.py) for that patient."""
+    return issue_token(authenticate(session, patient_id, date_of_birth).patient_id, now)
+
+
+def actor_from_token(token: str, now: datetime) -> Actor:
+    """The actor a valid, unexpired session token was issued to. Raises InvalidSession otherwise.
+
+    This is how the tools learn who is asking: from a token the server signed at sign-in, never from a
+    patient ID typed in a conversation or chosen by an LLM.
+    """
+    return Actor(patient_id=read_token(token, now), verified_by="session_token", _proof=_PROOF)
 
 
 def age_on(birthday: date, day: date) -> int:
@@ -178,6 +194,10 @@ def create_appointment(
             return earlier
 
     doctor, department, kind = find_doctor_and_type(session, doctor_id, appointment_type)
+    # Bookings with the same doctor take turns too. Otherwise two simultaneous inserts for one slot can each wait
+    # for the other's overlap check, and PostgreSQL aborts one with "deadlock detected" instead of a clean
+    # "slot unavailable". NO KEY UPDATE: it doesn't block the doctor foreign-key checks of other inserts.
+    session.execute(select(Doctor.id).where(Doctor.id == doctor.id).with_for_update(key_share=True))
     check_booking_rules(session, patient_id=patient_id, doctor=doctor, department=department, kind=kind,
                         starts_at=starts_at, mode=mode, now=now)
     return save_new_appointment(session, doctor, Appointment(
@@ -331,6 +351,17 @@ def get_appointment(session: Session, actor: Actor, appointment_id: str, now: da
     except NotAuthorized:
         raise AppointmentNotFound(f"No appointment {appointment_id!r} was found for you.") from None
     return appointment
+
+
+def list_upcoming_appointments(session: Session, actor: Actor, now: datetime) -> list[Appointment]:
+    """The actor's booked, future appointments, plus those of any child under 18 they are the guardian of."""
+    children = session.scalars(select(Patient).where(Patient.guardian_id == actor.patient_id)).all()
+    today = now.astimezone(HOSPITAL_TIME_ZONE).date()
+    patient_ids = [actor.patient_id] + [child.id for child in children
+                                        if age_on(child.date_of_birth, today) < ADULT_AGE]
+    return list(session.scalars(select(Appointment).where(
+        Appointment.patient_id.in_(patient_ids), Appointment.status == "booked", Appointment.starts_at > now)
+        .order_by(Appointment.starts_at)))
 
 
 @dataclass(frozen=True)

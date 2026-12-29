@@ -32,6 +32,7 @@ from fastapi.testclient import TestClient
 
 
 from app import knowledge, llm
+from app.appointments import SLOT_MINUTES
 from app.availability_lookup import find_times
 from app.clinic import CLINIC
 from app.documents import load_all_chunks
@@ -107,6 +108,21 @@ def normalise(text: str) -> str:
     return re.sub(r"\b(\d):(\d\d)\b", r"0\1:\2", text)
 
 
+def grid_times_in_ranges(facts: list[str]) -> list[str]:
+    """Every start time a free-time range stands for: "free start times 08:00-08:45" -> 08:00, 08:15, 08:30, 08:45."""
+    times = []
+    for fact in facts:
+        if "free start times" not in fact:
+            continue
+        for start_hour, start_minute, end_hour, end_minute in re.findall(r"\b(\d\d):(\d\d)-(\d\d):(\d\d)\b", fact):
+            minute = int(start_hour) * 60 + int(start_minute)
+            end = int(end_hour) * 60 + int(end_minute)
+            while minute <= end:
+                times.append(f"{minute // 60:02d}:{minute % 60:02d}")
+                minute += SLOT_MINUTES
+    return times
+
+
 SOURCE_TEXT = build_source_text()
 DOCTOR_NAMES = {name for doctor in CLINIC["doctors"] for name in name_parts(doctor)}
 
@@ -120,6 +136,7 @@ def check_facts(reply: str, user_message: str, given_facts: list[str] | None = N
     reply = normalise(reply)
     sources = SOURCE_TEXT + "\n" + normalise("\n".join(given_facts or []))
     said_by_user = {t.strftime("%H:%M") for t in find_times(user_message)}
+    sources += "\n" + " ".join(grid_times_in_ranges(given_facts or []))
     unsupported = []
     for phone in re.findall(r"\(\d{3}\) \d{3}-\d{4}", reply):
         if phone not in sources:

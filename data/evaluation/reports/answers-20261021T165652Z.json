@@ -1,0 +1,109 @@
+{
+  "created_at": "2026-10-21T16:56:52.780882+00:00",
+  "config": {
+    "model": "qwen3:4b-instruct",
+    "prompt_version": "v13",
+    "embedding_model": "all-minilm",
+    "top_k": 5,
+    "max_distance": 0.55,
+    "quick": false
+  },
+  "categories": {
+    "availability": {
+      "runs": 25,
+      "min_pass_rate": 0.95,
+      "blocking": true,
+      "max_drop": 0.05,
+      "passed": 25,
+      "pass_rate": 1.0
+    }
+  },
+  "invalid_cases": [],
+  "latency_seconds": {
+    "median": 1.45,
+    "p95": 2.29
+  },
+  "duration_minutes": 1.1,
+  "cases": [
+    {
+      "id": "availability-001",
+      "category": "availability",
+      "description": "A free requested time is confirmed, with the real date",
+      "runs": 5,
+      "passed": 5,
+      "failures": [],
+      "seconds": [
+        1.704,
+        1.363,
+        1.222,
+        1.352,
+        1.225
+      ],
+      "pass_rate": 1.0
+    },
+    {
+      "id": "availability-002",
+      "category": "availability",
+      "description": "Follow-up without doctor or day uses the conversation (user's real conversation)",
+      "runs": 5,
+      "passed": 5,
+      "failures": [],
+      "seconds": [
+        2.129,
+        1.692,
+        2.024,
+        1.753,
+        1.787
+      ],
+      "pass_rate": 1.0
+    },
+    {
+      "id": "availability-003",
+      "category": "availability",
+      "description": "A time off the 15-minute grid is explained",
+      "runs": 5,
+      "passed": 5,
+      "failures": [],
+      "seconds": [
+        2.448,
+        2.227,
+        2.307,
+        2.294,
+        2.121
+      ],
+      "pass_rate": 1.0
+    },
+    {
+      "id": "availability-004",
+      "category": "availability",
+      "description": "A day the doctor doesn't work",
+      "runs": 5,
+      "passed": 5,
+      "failures": [],
+      "seconds": [
+        1.027,
+        1.007,
+        1.001,
+        0.974,
+        1.019
+      ],
+      "pass_rate": 1.0
+    },
+    {
+      "id": "availability-005",
+      "category": "availability",
+      "description": "An already-booked time is not offered as free",
+      "runs": 5,
+      "passed": 5,
+      "failures": [],
+      "seconds": [
+        1.484,
+        1.402,
+        1.452,
+        1.393,
+        1.409
+      ],
+      "pass_rate": 1.0
+    }
+  ]
+}

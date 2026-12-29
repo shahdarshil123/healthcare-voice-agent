@@ -61,6 +61,13 @@ def test_facts_from_the_lookups_count_as_sources():
     assert check_facts(reply, "", ["free start times 10:00-13:45, 14:30-17:45"]) == []  # ...but in the lookup
 
 
+def test_a_free_time_range_covers_every_start_time_inside_it():
+    # "free start times 08:00-14:15" means 08:00, 08:15, 08:30, ... so naming any of them is supported.
+    facts = ["Dr. Raj Patel, new patient (45 minutes), Monday: free start times 08:00-14:15."]
+    assert check_facts("You could start at 08:15 or 08:30.", "", facts) == []
+    assert check_facts("You could start at 08:20.", "", facts) == ["time 08:20"]  # not a start time
+
+
 def test_times_the_user_said_count_as_sources():
     assert check_facts("8:29 AM is not a start time.", "Book Dr. Raj from 829 AM") == []
     assert check_facts("8:29 AM is not a start time.", "Book Dr. Raj on Monday") == ["time 08:29"]

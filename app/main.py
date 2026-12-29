@@ -2,11 +2,15 @@
 
 Run:
     uv run fastapi dev app/main.py --port 8010
+
+The MCP tools (app/mcp_server.py) are served by the same process at http://127.0.0.1:8010/mcp/
 """
 
 import json
 import logging
 import time
+from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 
 from fastapi import FastAPI, Form, HTTPException, UploadFile
@@ -14,13 +18,16 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.availability_lookup import look_up_availability
+from app.appointments import AuthenticationFailed, start_session
+from app.availability_lookup import current_time, look_up_availability
 from app.conversations import get_history, new_conversation_id, save_turn
 from app.database import make_engine, make_session_factory
 from app.departments import look_up_departments
 from app.doctors import look_up_doctors
 from app.knowledge import KnowledgeError, search
 from app.llm import LLMError, add_documents_to_question, chat
+from app.mcp_server import server as mcp_server
+from app.sessions import SESSION_MINUTES
 from app.speech import AudioError, transcribe
 
 # Show our diagnostic log lines (e.g. "carevoice.retrieval") in the server's terminal.
@@ -33,8 +40,21 @@ FRONTEND_PAGE = Path(__file__).parent.parent / "frontend" / "index.html"
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 
+# The MCP tools, as their own small web app. Stateless: every request stands alone and carries its own session
+# token, so there's no MCP connection state to keep between requests.
+mcp_app = mcp_server.streamable_http_app(streamable_http_path="/", stateless_http=True, json_response=True)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Start the MCP tools' request handling with the server, and stop it on shutdown."""
+    async with mcp_app.router.lifespan_context(mcp_app):
+        yield
+
+
 # The application object. Every endpoint is attached to it.
-app = FastAPI(title="CareVoice AI")
+app = FastAPI(title="CareVoice AI", lifespan=lifespan)
+app.mount("/mcp", mcp_app)
 
 
 # ---------- Shared steps, used by more than one endpoint ----------
@@ -184,6 +204,29 @@ def chat_with_assistant(request: ChatRequest):
     result = answer(conversation_id, request.message)
     result["conversation_id"] = conversation_id
     return result
+
+
+class SignInRequest(BaseModel):
+    """What /dev/sign-in expects: one of the FICTIONAL patients in data/synthetic/patients.json."""
+
+    patient_id: str = Field(pattern=r"^P-\d{4}$")
+    date_of_birth: date
+
+
+@app.post("/dev/sign-in")
+def dev_sign_in(request: SignInRequest):
+    """Development only: sign in as a fictional patient and get a short-lived session token for the MCP tools.
+
+    Send it with every tool call as the header "Authorization: Bearer <token>".
+    """
+    try:
+        with booking_database() as session:
+            token = start_session(session, request.patient_id, request.date_of_birth, current_time())
+    except AuthenticationFailed as error:
+        raise HTTPException(status_code=401, detail=str(error)) from error
+    except SQLAlchemyError as error:
+        raise HTTPException(status_code=503, detail=UNAVAILABLE_MESSAGE) from error
+    return {"token": token, "token_type": "Bearer", "expires_in_minutes": SESSION_MINUTES}
 
 
 @app.post("/voice-chat")
