@@ -1,0 +1,6 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Keyboard users see where they are; mouse users don't get a ring on every click. */
+:focus-visible { outline: 2px solid #2f6fdb; outline-offset: 2px; }

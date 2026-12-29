@@ -27,6 +27,8 @@ def similarity(a: list[float], b: list[float]) -> float:
     return dot_product / (length_a * length_b)
 
 
+# A short demo script: plain lowercase names read better here than CONSTANTS.
+# pylint: disable=invalid-name
 question = "How much will I be charged if I don't show up?"
 passages = [
     "Did not attend and did not cancel (no-show): $50",

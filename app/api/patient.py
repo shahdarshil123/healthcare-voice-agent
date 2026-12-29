@@ -18,11 +18,12 @@ from datetime import date
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Path, Query, Request, status
-from pydantic import AwareDatetime, BaseModel, ConfigDict, EmailStr, Field, NaiveDatetime
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
 from app import appointments, patients, proposals
 from app.api.deps import Database, PatientUser
-from app.api.schemas import AppointmentOut, Page, PatientSummary, ProposalOut
+from app.api.schemas import (AppointmentOut, Mode, Page, PatientSummary, ProposalOut, RescheduleRequest, StartTime,
+                             reschedule_proposal)
 from app.appointments import HOSPITAL_TIME_ZONE, Actor, actor_for_user, age_on
 from app.audit import request_info
 from app.availability_lookup import current_time
@@ -33,9 +34,6 @@ router = APIRouter(prefix="/api/me", tags=["patient"])
 
 AppointmentIdPath = Annotated[str, Path(pattern=r"^A-\d{4,}$", description="e.g. A-1001")]
 ProposalIdPath = Annotated[str, Path(pattern=r"^prop-[\w-]{10,40}$")]
-Mode = Literal["in_person", "telehealth"]
-# A start time, either with its offset (2026-10-27T09:00-07:00) or without (read as hospital time).
-StartTime = Annotated[AwareDatetime | NaiveDatetime, Field(description="e.g. 2026-10-27T09:00 (hospital time)")]
 
 
 def as_actor(user: User) -> Actor:
@@ -146,11 +144,6 @@ class BookingRequest(BaseModel):
                                    description="Leave out to book for yourself; set it to book for your child.")
 
 
-class RescheduleRequest(BaseModel):
-    starts_at: StartTime
-    mode: Mode | None = None  # leave out to keep the current one
-
-
 class BookingOut(BaseModel):
     appointment: AppointmentOut
     replaced_appointment: AppointmentOut | None  # for a reschedule: the old appointment, now cancelled
@@ -173,11 +166,7 @@ def propose_booking(body: BookingRequest, user: PatientUser, db: Database) -> Pr
 def propose_reschedule(appointment_id: AppointmentIdPath, body: RescheduleRequest, user: PatientUser,
                        db: Database) -> ProposalOut:
     """Step 1 of moving an appointment (same doctor and type). Shows the late fee, if moving it now has one."""
-    proposal = proposals.propose_reschedule(db, as_actor(user), appointment_id=appointment_id,
-                                            starts_at=in_hospital_time(body.starts_at), mode=body.mode,
-                                            now=current_time())
-    db.commit()
-    return ProposalOut(**describe_proposal(proposal))
+    return reschedule_proposal(db, as_actor(user), appointment_id, body)
 
 
 @router.post("/booking-proposals/{proposal_id}/confirm")

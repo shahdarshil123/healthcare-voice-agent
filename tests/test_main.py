@@ -24,11 +24,24 @@ def test_health_says_ok():
     assert response.json() == {"status": "ok"}
 
 
-def test_home_page_is_served():
-    response = client.get("/")
+def test_the_web_app_is_served_for_any_page_address():
+    for address in ("/", "/staff/patients/P-1001"):
+        response = client.get(address)
+        assert response.status_code == 200
+        assert "CareVoice AI" in response.text
 
-    assert response.status_code == 200
-    assert "Start recording" in response.text
+
+def test_an_unknown_api_address_is_still_a_json_404():
+    response = client.get("/api/does-not-exist")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "not_found"
+
+
+def test_files_outside_the_built_app_cannot_be_read():
+    response = client.get("/..%2F..%2Fpyproject.toml")
+
+    assert "[project]" not in response.text
 
 
 def test_transcribes_real_audio():

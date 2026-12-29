@@ -3,6 +3,7 @@
 # Pytest passes fixtures in by parameter name, which Pylint misreads as unused or shadowed names.
 # pylint: disable=redefined-outer-name,unused-argument
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -79,7 +80,10 @@ def db_engine():
             connection.execute(text(f"DROP DATABASE IF EXISTS {TEST_DATABASE} WITH (FORCE)"))
             connection.execute(text(f"CREATE DATABASE {TEST_DATABASE}"))
     except OperationalError:
-        pytest.skip("PostgreSQL isn't running. Start it with: docker compose up -d")
+        message = "PostgreSQL isn't running. Start it with: docker compose up -d"
+        if os.environ.get("CI"):  # on GitHub Actions a missing database is an error, not a reason to skip
+            pytest.fail(message)
+        pytest.skip(message)
     finally:
         admin.dispose()
 
@@ -136,6 +140,35 @@ def api_db(db_engine):
     app.dependency_overrides.pop(get_db, None)
     transaction.rollback()
     connection.close()
+
+
+TEST_PASSWORD = "a long enough password"
+
+
+@pytest.fixture
+def login_as(api_db):
+    """A function that creates an account and logs in through the API, returning the Authorization header.
+
+        login_as(client, "P-1001")          a patient account for fictional patient P-1001
+        login_as(client, role="staff")      a staff (or admin) account
+    """
+    from app.auth import create_user  # pylint: disable=import-outside-toplevel
+    from app.models import Patient  # pylint: disable=import-outside-toplevel
+
+    def log_in(client, patient_id: str | None = None, role: str = "patient", email: str | None = None) -> dict:
+        email = email or f"{(patient_id or role).lower()}@example.com"
+        with api_db() as session:
+            name = "Test User"
+            if patient_id:
+                patient = session.get(Patient, patient_id)
+                name = f"{patient.first_name} {patient.last_name}"
+            create_user(session, email=email, password=TEST_PASSWORD, full_name=name, role=role,
+                        patient_id=patient_id)
+            session.commit()
+        response = client.post("/api/auth/login", json={"email": email, "password": TEST_PASSWORD})
+        return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+    return log_in
 
 
 @pytest.fixture

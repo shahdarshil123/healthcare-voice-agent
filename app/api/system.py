@@ -1,4 +1,4 @@
-"""System endpoints: the web page, and the two checks that deployment tools use.
+"""System endpoints: the two checks that deployment tools use.
 
 - /health ("liveness"): is the server process running? Cheap, checks nothing else.
 - /ready ("readiness"): can it do its job? Checks PostgreSQL, Ollama and the knowledge base. A load balancer
@@ -6,26 +6,16 @@
 """
 
 import time
-from pathlib import Path
 
 import httpx
 from fastapi import APIRouter
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app import database, knowledge
 from app.config import settings
 
 router = APIRouter(tags=["system"])
-
-# The current web page. Part E replaces it with the React app.
-FRONTEND_PAGE = Path(__file__).parent.parent.parent / "frontend" / "index.html"
-
-
-@router.get("/", include_in_schema=False)
-def home():
-    return FileResponse(FRONTEND_PAGE)
-
 
 @router.get("/health")
 def health():

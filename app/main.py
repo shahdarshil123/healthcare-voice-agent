@@ -21,7 +21,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import admin, assistant, auth, clinic, patient, system
+from app.api import admin, assistant, auth, clinic, frontend, patient, staff, system
 from app.config import settings
 from app.errors import install_error_handlers
 from app.mcp_server import server as mcp_server
@@ -62,6 +62,8 @@ app.include_router(system.router)
 app.include_router(auth.router)
 app.include_router(clinic.router)
 app.include_router(patient.router)
+app.include_router(staff.router)
 app.include_router(assistant.router)
 app.include_router(admin.router)
 app.mount("/mcp", mcp_app)
+app.include_router(frontend.router)  # LAST: it answers every other address with the React app

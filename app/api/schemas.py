@@ -5,11 +5,15 @@ Declaring them (instead of returning plain dicts) does three things: FastAPI che
 """
 
 from datetime import date
-from typing import Generic, TypeVar
+from typing import Annotated, Generic, Literal, TypeVar
 
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field, NaiveDatetime
+from sqlalchemy.orm import Session
 
-from app.clinic_info import describe_appointment
+from app import proposals
+from app.appointments import Actor
+from app.availability_lookup import current_time
+from app.clinic_info import describe_appointment, describe_proposal, in_hospital_time
 from app.models import Appointment
 
 T = TypeVar("T")
@@ -100,3 +104,22 @@ class PatientSummary(BaseModel):
     first_name: str
     last_name: str
     date_of_birth: date
+
+
+# A start time, either with its offset (2026-10-27T09:00-07:00) or without (read as hospital time).
+StartTime = Annotated[AwareDatetime | NaiveDatetime, Field(description="e.g. 2026-10-27T09:00 (hospital time)")]
+Mode = Literal["in_person", "telehealth"]
+
+
+class RescheduleRequest(BaseModel):
+    starts_at: StartTime
+    mode: Mode | None = None  # leave out to keep the current one
+
+
+def reschedule_proposal(db: Session, actor: Actor, appointment_id: str, body: RescheduleRequest) -> ProposalOut:
+    """Step 1 of moving an appointment, for the patient portal and the front desk alike. Commits the proposal."""
+    proposal = proposals.propose_reschedule(db, actor, appointment_id=appointment_id,
+                                            starts_at=in_hospital_time(body.starts_at), mode=body.mode,
+                                            now=current_time())
+    db.commit()
+    return ProposalOut(**describe_proposal(proposal))

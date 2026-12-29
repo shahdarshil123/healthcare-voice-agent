@@ -25,6 +25,8 @@ models, and all hospital data is **fictional** (Brightwater Community Hospital, 
 | **Safe booking** | The patient's identity comes from their **login**, never from the AI. Booking takes **two steps** (propose, then confirm), so the AI can't book without the user saying yes. |
 | **Accounts and roles** | Patient, staff and admin accounts. Argon2 password hashing, short-lived JWT access tokens, rotating refresh tokens in an HttpOnly cookie, account lockout, rate limiting, and role checks (RBAC) on every protected endpoint. |
 | **Patient portal API** | Profile (contact details and insurance), children under 18, upcoming and past appointments with paging, two-step booking, one-step atomic rescheduling, and a fee preview before cancelling. Booking proposals are stored in PostgreSQL, so they survive restarts. |
+| **Staff and admin API** | Dashboard figures (no-show rate, late fees, bookings per day and department), all appointments with filters, attendance (attended / no-show), fee waivers for the hospital's listed reasons only, front-desk booking for a patient, the day's schedule, patient search and records. Admins create staff accounts, disable accounts (signed out at once), change roles and end lockouts, with safety rules (no self-lockout, always one admin). |
+| **Web app (React)** | Sign-in and patient sign-up; a patient portal (appointments, booking, moving and cancelling with the fee shown first, profile, children); staff pages (dashboard with charts, appointments, schedule, patients, front-desk booking); admin pages (accounts, audit log); and the voice/chat assistant. |
 | **Audit log** | Logins, failed attempts, lockouts, password changes, bookings and cancellations are recorded. PostgreSQL itself makes the log append-only. |
 | **Evaluations** | Automated tests for entity detection and answer quality (safety, grounding, refusals, booking, availability). |
 
@@ -35,7 +37,7 @@ models, and all hospital data is **fictional** (Brightwater Community Hospital, 
 ```mermaid
 flowchart LR
     subgraph Client
-        UI["Browser page<br/>frontend/index.html"]
+        UI["React web app<br/>frontend/ (Vite + TypeScript)"]
         Agent["AI agent / MCP client<br/>(Phase 6)"]
     end
 
@@ -142,7 +144,9 @@ Key safety rules:
 | Database | PostgreSQL 16 (Docker), SQLAlchemy 2, Alembic |
 | AI tools | MCP (`mcp` 2.3), streamable HTTP |
 | Security | Argon2 (argon2-cffi), JWT (PyJWT), HttpOnly refresh cookies, RBAC |
-| Tooling | uv, pytest, pylint |
+| Frontend | React 18, TypeScript, Vite, Tailwind CSS, TanStack Query, React Router, Recharts, lucide icons |
+| Delivery | Docker (multi-stage image), Docker Compose, GitHub Actions CI |
+| Tooling | uv, pytest, pylint, npm |
 
 ---
 
@@ -155,17 +159,21 @@ app/
   errors.py               One error format for every endpoint (global error handling)
   middleware.py           Request IDs and one log line per request
   api/                    The endpoints, one router per area
-    system.py             /, /health, /ready
+    system.py             /health, /ready
     assistant.py          /api/chat, /api/voice-chat, /api/transcribe
     auth.py               /api/auth/* (register, login, refresh, logout, me, change-password)
     clinic.py             /api/departments, /api/doctors, availability (public)
     patient.py            /api/me/* (patient accounts only)
+    staff.py              /api/staff/* (staff and admins)
+    frontend.py           Serves the built React app for every other address
     schemas.py            Shared response shapes (Page, AppointmentOut, ...)
-    admin.py              /api/admin/* (admin only)
+    admin.py              /api/admin/* (admin only: accounts, audit log)
     deps.py               RBAC: CurrentUser, PatientUser, StaffUser, AdminUser
   assistant.py            The answer pipeline: search + lookups + LLM
   clinic_info.py          How appointments, doctors and proposals are described (shared by API and MCP)
   patients.py             A patient's own profile: what they may change
+  staff.py                Dashboard figures, appointment search, day schedule, patient search
+  users.py                Account management rules (disable, roles, unlock)
   security.py             Password hashing (Argon2), access tokens (JWT), refresh tokens
   auth.py                 Register, login + lockout, refresh rotation, logout, change password
   audit.py                The audit log (append-only)
@@ -189,7 +197,12 @@ data/
   synthetic/              Fictional clinic, patients and appointments
   evaluation/             Test cases, baselines and reports
 docs/appointments.md      Design notes for the appointment system
-frontend/index.html       Simple chat and voice page
+frontend/                 The React app (npm run dev / npm run build)
+  src/lib/                API client (tokens, auto-refresh), login state, types, formatting
+  src/components/         UI building blocks, page frame, booking and cancel dialogs
+  src/pages/              Sign-in, assistant, patient/, staff/, admin/ pages
+Dockerfile, docker/       The app image (builds the React app, then the Python server)
+.github/workflows/ci.yml  Tests, lint, type check and builds on every push
 tests/                    pytest suite
 ingest.py, seed.py        Load documents into ChromaDB / data into PostgreSQL
 create_admin.py           Create the first admin (or a staff) account
@@ -228,15 +241,43 @@ cp .env.example .env
 
 # 7. Start the server
 uv run fastapi dev app/main.py --port 8010
+
+# 8. In a second terminal: the web app, with instant reloads while you edit it
+cd frontend
+npm install
+npm run dev
 ```
 
-Open http://127.0.0.1:8010 for the chat page, or http://127.0.0.1:8010/docs for the interactive API docs.
+Open http://localhost:5173 for the web app (it passes `/api` calls to the server on 8010), or
+http://127.0.0.1:8010/docs for the interactive API docs. Patients create their account on the sign-up page
+with their patient ID and date of birth (e.g. `P-1001`, see `data/synthetic/patients.json`).
+
+The synthetic appointments are in October–November 2026. To see them as "upcoming", set
+`CAREVOICE_NOW=2026-10-20T12:00` in `.env`, which freezes the server's clock at that moment.
+
+Without the dev server, `npm run build` puts the app in `frontend/dist/`, and FastAPI serves it at
+http://127.0.0.1:8010.
+
+### Running everything in Docker
+
+```bash
+# Once: a secret key in .env (the app refuses to start in production without one)
+python -c "import secrets; print('CAREVOICE_SECRET_KEY=' + secrets.token_urlsafe(48))" >> .env
+
+docker compose --profile app up -d --build        # PostgreSQL + the app (migrations run on start)
+docker compose --profile app run --rm app python seed.py
+docker compose --profile app run --rm app python create_admin.py admin@example.com "Your Name"
+```
+
+Then open http://localhost:8020. Ollama stays on your computer; the container reaches it through
+`host.docker.internal`. The knowledge base is the `data/chroma/` folder built by `ingest.py`, shared with
+the container.
 
 ### API endpoints
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/` | Chat and voice web page |
+| GET | `/` and other pages | The React web app |
 | GET | `/health` | Liveness: the server is running |
 | GET | `/ready` | Readiness: checks PostgreSQL, Ollama and the knowledge base (503 if any is down) |
 | POST | `/api/chat` | Text message in, reply out (`message`, optional `conversation_id`) |
@@ -260,6 +301,17 @@ Open http://127.0.0.1:8010 for the chat page, or http://127.0.0.1:8010/docs for 
 | POST | `/api/me/booking-proposals/{id}/confirm` | **Patient.** Step 2: book (or move) exactly what was proposed |
 | GET | `/api/me/appointments/{id}/cancellation` | **Patient.** What cancelling now would cost |
 | POST | `/api/me/appointments/{id}/cancel` | **Patient.** Cancel (the fee is recorded) |
+| GET | `/api/staff/dashboard` | **Staff.** Figures for today, the last 30 days and the next 14/30 days |
+| GET | `/api/staff/appointments` | **Staff.** All appointments; filter by days, doctor, department, patient, status |
+| POST | `/api/staff/appointments/{id}/attendance` | **Staff.** Mark attended or no-show (once it has started) |
+| GET / POST | `/api/staff/appointments/{id}/cancellation`, `/cancel` | **Staff.** Fee preview; cancel, optionally waiving the fee for a listed reason |
+| POST | `/api/staff/booking-proposals` (+ `/confirm`) | **Staff.** Front-desk booking for a patient, two steps |
+| POST | `/api/staff/appointments/{id}/reschedule-proposals` | **Staff.** Move a patient's appointment |
+| GET | `/api/staff/schedule` | **Staff.** A day: each working doctor's shifts and appointments |
+| GET | `/api/staff/patients`, `/api/staff/patients/{id}` | **Staff.** Patient search and full record |
+| GET / POST | `/api/admin/users` | **Admin only.** List and search accounts; create staff or admin accounts |
+| PATCH | `/api/admin/users/{id}` | **Admin only.** Disable / enable (signs out at once), staff ↔ admin, rename |
+| POST | `/api/admin/users/{id}/unlock` | **Admin only.** End a lockout early |
 | GET | `/api/admin/audit-log` | **Admin only.** The audit log, filterable and paginated |
 | — | `/mcp/` | MCP server (streamable HTTP) |
 
@@ -269,7 +321,7 @@ the token from `/api/auth/login`.
 | Role | Can |
 |---|---|
 | `patient` | Their own profile and appointments (and their child's, while under 18) |
-| `staff` | The clinic's schedule and all appointments (Part D) |
+| `staff` | The dashboard, schedule, all appointments and patient records; book, move and cancel for patients; mark attendance; waive late fees for listed reasons |
 | `admin` | Everything staff can, plus user accounts and the audit log |
 
 Every error has the same shape, and every response carries an `X-Request-ID` header that matches the server log:
@@ -298,6 +350,8 @@ Every error has the same shape, and every response carries an `X-Request-ID` hea
 ```bash
 uv run pytest                    # fast tests (no AI models needed)
 uv run pytest -m model           # slow tests that use the real models (Ollama running)
+uv run --with pylint pylint app tests *.py   # lint (10/10 expected)
+cd frontend && npm run typecheck && npm run build   # the web app compiles
 
 uv run python evaluate_entities.py               # doctor / department detection
 uv run python evaluate_answers.py --quick        # answer quality smoke test
@@ -310,7 +364,8 @@ Latest results:
 - **Answers** (prompt v13, full run): safety **300/300**; booking, departments, grounding, refusals and
   conversation at 100%; doctor questions at 78% (below the 95% target, still being worked on).
 
-Reports are saved in `data/evaluation/reports/`.
+Reports are saved in `data/evaluation/reports/`. On GitHub, every push runs the tests, lint, the frontend
+build and the Docker build (`.github/workflows/ci.yml`), without Ollama: the fast tests use a fake model.
 
 ---
 
@@ -322,14 +377,16 @@ Reports are saved in `data/evaluation/reports/`.
 - [x] Backend foundation A: config, global error handling, request IDs, routers, `/ready`
 - [x] Backend foundation B: accounts, login, RBAC, lockout, rate limiting, audit log
 - [x] Backend foundation C: patient API (profile, appointments, booking, rescheduling, cancelling)
-- [ ] Backend foundation D–F: admin/staff API, React frontend, Docker + CI
+- [x] Backend foundation D: staff API (dashboard, attendance, fee waivers, front desk) and account management
+- [x] Backend foundation E: React web app for patients, staff and admins
+- [x] Backend foundation F: Docker image, Compose profile, GitHub Actions CI
 - [ ] Phase 6: Agent orchestrator (LangGraph): route questions to RAG and bookings to a tool-using booking agent; structured booking state; ask about ambiguous dates
 - [ ] Phase 7: Redis session memory (conversations and proposals survive restarts)
 - [ ] Phase 8: Text-to-speech and real-time voice over WebSockets
-- [ ] Phase 9: Background jobs (Celery: reminders, checks) and an admin API
+- [ ] Phase 9: Background jobs (Celery: reminders, checks)
 - [ ] Phase 10: ML wait-time / patient-load prediction with MLflow, drift checks and retraining
 - [ ] Phase 11: AI operations monitor agent
-- [ ] Phase 12: Full Docker Compose stack and CI with GitHub Actions
+- [ ] Phase 12: Full Docker Compose stack (Redis, workers, monitoring) and deployment
 
 ---
 

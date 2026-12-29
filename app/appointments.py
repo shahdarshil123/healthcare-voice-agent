@@ -142,6 +142,19 @@ def actor_for_user(user: User) -> Actor:
     return Actor(patient_id=user.patient_id, verified_by="login", user_id=user.id, _proof=_PROOF)
 
 
+STAFF_ROLES = ("staff", "admin")
+
+
+def actor_for_staff(user: User, patient_id: str) -> Actor:
+    """A staff member (front desk) acting ON BEHALF OF a patient: booking, moving or cancelling for them.
+
+    The appointment rules are the patient's rules; the audit log records the staff member (user_id).
+    """
+    if user.role not in STAFF_ROLES:
+        raise NotAuthorized("Only hospital staff can act on behalf of a patient.")
+    return Actor(patient_id=patient_id, verified_by="staff", user_id=user.id, _proof=_PROOF)
+
+
 def age_on(birthday: date, day: date) -> int:
     return day.year - birthday.year - ((day.month, day.day) < (birthday.month, birthday.day))
 
@@ -449,15 +462,51 @@ def mark_cancelled(appointment: Appointment, now: datetime, fee_usd: int) -> Non
     appointment.cancellation_fee_usd = fee_usd
 
 
+class FeeWaiverNotAllowed(AppointmentError):
+    status_code = 422
+    code = "fee_waiver_not_allowed"
+
+
 def cancel_appointment(session: Session, actor: Actor, appointment_id: str, now: datetime, *,
-                       info: RequestInfo | None = None) -> Cancellation:
+                       info: RequestInfo | None = None, waive_fee_reason: str | None = None) -> Cancellation:
     """Cancel a booked, future appointment. Less than the notice period before it means a late fee.
 
+    Staff may waive the fee, but only for a reason the clinic's policy lists (clinic.json: fee_waiver_reasons).
     Written to the audit log in the same transaction, whichever channel (website or AI tools) asked.
     """
     terms = cancellation_terms(session, actor, appointment_id, now)
-    mark_cancelled(terms.appointment, now, terms.fee_usd)
+    fee = terms.fee_usd
+    if waive_fee_reason is not None:
+        if actor.verified_by != "staff":
+            raise FeeWaiverNotAllowed("Only hospital staff can waive a late cancellation fee.")
+        if waive_fee_reason not in POLICIES["fee_waiver_reasons"]:
+            raise FeeWaiverNotAllowed(f"A fee can be waived for: {', '.join(POLICIES['fee_waiver_reasons'])}.")
+        fee = 0
+    mark_cancelled(terms.appointment, now, fee)
     record(session, "appointment.cancel", actor_user_id=actor.user_id, target_type="appointment",
-           target_id=appointment_id, info=info, patient_id=terms.appointment.patient_id, late_fee_usd=terms.fee_usd)
+           target_id=appointment_id, info=info, patient_id=terms.appointment.patient_id, late_fee_usd=fee,
+           **({"fee_waived": waive_fee_reason} if waive_fee_reason and terms.fee_usd else {}))
     session.flush()
-    return Cancellation(terms.appointment, terms.fee_usd)
+    return Cancellation(terms.appointment, fee)
+
+
+ATTENDANCE_STATUSES = ("completed", "no_show")
+
+
+def record_attendance(session: Session, appointment_id: str, status: str, now: datetime, *,
+                      staff_user_id: int, info: RequestInfo | None = None) -> Appointment:
+    """Staff: mark a booked appointment as completed or no-show, once it has started. The caller commits."""
+    if status not in ATTENDANCE_STATUSES:
+        raise InvalidTransition(f"An appointment can be marked as: {', '.join(ATTENDANCE_STATUSES)}.")
+    appointment = session.get(Appointment, appointment_id)
+    if appointment is None:
+        raise AppointmentNotFound(f"There is no appointment {appointment_id!r}.")
+    if appointment.status != "booked":
+        raise InvalidTransition(f"Appointment {appointment_id} is {appointment.status}, not booked.")
+    if appointment.starts_at > now:
+        raise InvalidTransition("An appointment can only be marked once its start time has passed.")
+    appointment.status = status
+    record(session, f"appointment.{status}", actor_user_id=staff_user_id, target_type="appointment",
+           target_id=appointment_id, info=info, patient_id=appointment.patient_id)
+    session.flush()
+    return appointment

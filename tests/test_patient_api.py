@@ -18,11 +18,8 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from app.auth import create_user
 from app.main import app
-from app.models import Appointment, AuditEvent, BookingProposal, Patient
-
-PASSWORD = "a long enough password"
+from app.models import Appointment, AuditEvent, BookingProposal
 
 
 @pytest.fixture
@@ -31,18 +28,10 @@ def client(api_db, monkeypatch):
     return TestClient(app)
 
 
-def login_as(client, api_db, patient_id: str | None = None, role: str = "patient") -> dict:
-    """Create an account (patient, or staff/admin when patient_id is None) and log in. Returns the auth header."""
-    email = f"{(patient_id or role).lower()}@example.com"
-    with api_db() as session:
-        name = "Test User"
-        if patient_id:
-            patient = session.get(Patient, patient_id)
-            name = f"{patient.first_name} {patient.last_name}"
-        create_user(session, email=email, password=PASSWORD, full_name=name, role=role, patient_id=patient_id)
-        session.commit()
-    token = client.post("/api/auth/login", json={"email": email, "password": PASSWORD}).json()["access_token"]
-    return {"Authorization": f"Bearer {token}"}
+@pytest.fixture
+def login(login_as):
+    """login(client, api_db, "P-1001") -> the Authorization header (api_db is accepted and ignored, for brevity)."""
+    return lambda client, api_db, patient_id=None, role="patient": login_as(client, patient_id, role)
 
 
 def free_slots(client, doctor_id="dr-raj-patel", appointment_type="follow_up", day="2026-10-26") -> list[str]:
@@ -105,23 +94,23 @@ def test_availability_needs_a_type_the_department_offers(client):
 
 # ---------- Who may use the patient API ----------
 
-def test_the_patient_api_needs_a_patient_login(client, api_db):
+def test_the_patient_api_needs_a_patient_login(client, api_db, login):
     assert client.get("/api/me/profile").status_code == 401
-    staff = login_as(client, api_db, role="staff")
+    staff = login(client, api_db, role="staff")
     response = client.get("/api/me/profile", headers=staff)
     assert response.status_code == 403  # staff and admins get their own endpoints (Part D)
 
 
 # ---------- Profile ----------
 
-def test_a_patient_sees_their_own_profile(client, api_db):
-    profile = client.get("/api/me/profile", headers=login_as(client, api_db, "P-1001")).json()
+def test_a_patient_sees_their_own_profile(client, api_db, login):
+    profile = client.get("/api/me/profile", headers=login(client, api_db, "P-1001")).json()
     assert profile["patient_id"] == "P-1001" and profile["date_of_birth"] == "1968-04-11"
     assert profile["insurance_plan"] == "Medicare" and profile["insurance_accepted"] is True
 
 
-def test_contact_details_can_be_changed_and_the_change_is_audited(client, api_db):
-    headers = login_as(client, api_db, "P-1001")
+def test_contact_details_can_be_changed_and_the_change_is_audited(client, api_db, login):
+    headers = login(client, api_db, "P-1001")
     response = client.patch("/api/me/profile", headers=headers,
                             json={"phone": "(503) 555-0199", "preferred_language": "Spanish"})
 
@@ -132,21 +121,21 @@ def test_contact_details_can_be_changed_and_the_change_is_audited(client, api_db
     assert event.details == {"fields": ["phone", "preferred_language"]}  # which fields, never their values
 
 
-def test_name_and_date_of_birth_cant_be_changed_by_the_patient(client, api_db):
-    response = client.patch("/api/me/profile", headers=login_as(client, api_db, "P-1001"),
+def test_name_and_date_of_birth_cant_be_changed_by_the_patient(client, api_db, login):
+    response = client.patch("/api/me/profile", headers=login(client, api_db, "P-1001"),
                             json={"first_name": "Someone", "date_of_birth": "2000-01-01"})
     assert response.status_code == 422
     assert {field["field"] for field in response.json()["error"]["fields"]} == {"first_name", "date_of_birth"}
 
 
 @pytest.mark.parametrize("changes", [{"phone": "(503) 867-5309"}, {"email": "daniel@gmail.com"}])
-def test_only_fictional_contact_details_are_accepted(client, api_db, changes):
-    response = client.patch("/api/me/profile", headers=login_as(client, api_db, "P-1001"), json=changes)
+def test_only_fictional_contact_details_are_accepted(client, api_db, changes, login):
+    response = client.patch("/api/me/profile", headers=login(client, api_db, "P-1001"), json=changes)
     assert response.status_code == 422 and response.json()["error"]["code"] == "invalid_profile"
 
 
-def test_insurance_must_be_a_plan_the_hospital_accepts(client, api_db):
-    headers = login_as(client, api_db, "P-1001")
+def test_insurance_must_be_a_plan_the_hospital_accepts(client, api_db, login):
+    headers = login(client, api_db, "P-1001")
     refused = client.patch("/api/me/profile", headers=headers, json={"insurance_plan": "Made Up Health"})
     assert refused.status_code == 422
 
@@ -154,41 +143,41 @@ def test_insurance_must_be_a_plan_the_hospital_accepts(client, api_db):
     assert self_pay["insurance_plan"] is None and self_pay["insurance_member_id"] is None
 
 
-def test_a_guardian_sees_their_children(client, api_db):
-    children = client.get("/api/me/dependents", headers=login_as(client, api_db, "P-1005")).json()
+def test_a_guardian_sees_their_children(client, api_db, login):
+    children = client.get("/api/me/dependents", headers=login(client, api_db, "P-1005")).json()
     assert [(child["patient_id"], child["age"]) for child in children] == [("P-1004", 7)]
 
 
 # ---------- Listing appointments ----------
 
-def test_upcoming_appointments_are_listed_soonest_first_with_paging(client, api_db):
-    headers = login_as(client, api_db, "P-1001")
+def test_upcoming_appointments_are_listed_soonest_first_with_paging(client, api_db, login):
+    headers = login(client, api_db, "P-1001")
     page = client.get("/api/me/appointments", params={"limit": 1}, headers=headers).json()
     assert page["total"] == 2 and [item["appointment_id"] for item in page["items"]] == ["A-0001"]
     assert page["items"][0]["can_change"] is True
 
 
-def test_guardians_see_their_childs_appointments_too(client, api_db):
-    page = client.get("/api/me/appointments", headers=login_as(client, api_db, "P-1005")).json()
+def test_guardians_see_their_childs_appointments_too(client, api_db, login):
+    page = client.get("/api/me/appointments", headers=login(client, api_db, "P-1005")).json()
     assert [item["appointment_id"] for item in page["items"]] == ["A-0004"]
 
 
-def test_past_appointments(client, api_db):
+def test_past_appointments(client, api_db, login):
     page = client.get("/api/me/appointments", params={"when": "past"},
-                      headers=login_as(client, api_db, "P-1008")).json()
+                      headers=login(client, api_db, "P-1008")).json()
     assert [(item["appointment_id"], item["status"], item["can_change"]) for item in page["items"]] == [
         ("A-0008", "completed", False)]
 
 
-def test_someone_elses_appointment_is_not_found(client, api_db):
-    response = client.get("/api/me/appointments/A-0002", headers=login_as(client, api_db, "P-1001"))
+def test_someone_elses_appointment_is_not_found(client, api_db, login):
+    response = client.get("/api/me/appointments/A-0002", headers=login(client, api_db, "P-1001"))
     assert response.status_code == 404 and response.json()["error"]["code"] == "appointment_not_found"
 
 
 # ---------- Booking: propose, then confirm ----------
 
-def test_proposing_books_nothing_and_confirming_books_exactly_the_proposal(client, api_db):
-    headers = login_as(client, api_db, "P-1019")
+def test_proposing_books_nothing_and_confirming_books_exactly_the_proposal(client, api_db, login):
+    headers = login(client, api_db, "P-1019")
     starts_at = free_slots(client)[0]
     proposal = propose(client, headers, starts_at)
 
@@ -202,36 +191,36 @@ def test_proposing_books_nothing_and_confirming_books_exactly_the_proposal(clien
     assert "appointment.create" in audit_actions(api_db)
 
 
-def test_proposals_are_kept_in_the_database(client, api_db):
+def test_proposals_are_kept_in_the_database(client, api_db, login):
     # So a server restart between "here's the summary" and "yes" doesn't lose the booking.
-    proposal_id = propose(client, login_as(client, api_db, "P-1019"), free_slots(client)[0]).json()["proposal_id"]
+    proposal_id = propose(client, login(client, api_db, "P-1019"), free_slots(client)[0]).json()["proposal_id"]
     with api_db() as session:
         assert session.get(BookingProposal, proposal_id) is not None
 
 
-def test_confirming_twice_books_once(client, api_db):
-    headers = login_as(client, api_db, "P-1019")
+def test_confirming_twice_books_once(client, api_db, login):
+    headers = login(client, api_db, "P-1019")
     proposal_id = propose(client, headers, free_slots(client)[0]).json()["proposal_id"]
     first, again = confirm(client, headers, proposal_id).json(), confirm(client, headers, proposal_id).json()
     assert first["appointment"]["appointment_id"] == again["appointment"]["appointment_id"]
     assert client.get("/api/me/appointments", headers=headers).json()["total"] == 1
 
 
-def test_only_the_person_who_proposed_can_confirm(client, api_db):
-    proposal_id = propose(client, login_as(client, api_db, "P-1019"), free_slots(client)[0]).json()["proposal_id"]
-    response = confirm(client, login_as(client, api_db, "P-1020"), proposal_id)
+def test_only_the_person_who_proposed_can_confirm(client, api_db, login):
+    proposal_id = propose(client, login(client, api_db, "P-1019"), free_slots(client)[0]).json()["proposal_id"]
+    response = confirm(client, login(client, api_db, "P-1020"), proposal_id)
     assert response.status_code == 404 and response.json()["error"]["code"] == "proposal_not_found"
 
 
-def test_booking_rules_give_clear_errors(client, api_db):
-    headers = login_as(client, api_db, "P-1019")
+def test_booking_rules_give_clear_errors(client, api_db, login):
+    headers = login(client, api_db, "P-1019")
     assert propose(client, headers, "2026-10-26T09:10").json()["error"]["code"] == "invalid_time"
     taken = propose(client, headers, "2026-10-30T08:00")  # A-0005 is with Dr. Patel then
     assert taken.status_code == 409 and taken.json()["error"]["code"] == "slot_unavailable"
 
 
-def test_a_guardian_can_book_for_their_child_but_not_for_another_adult(client, api_db):
-    headers = login_as(client, api_db, "P-1005")
+def test_a_guardian_can_book_for_their_child_but_not_for_another_adult(client, api_db, login):
+    headers = login(client, api_db, "P-1005")
     slot = free_slots(client, "dr-aisha-rahman")[0]
     child = propose(client, headers, slot, doctor_id="dr-aisha-rahman", patient_id="P-1004")
     assert child.status_code == 201 and child.json()["patient_id"] == "P-1004"
@@ -242,8 +231,8 @@ def test_a_guardian_can_book_for_their_child_but_not_for_another_adult(client, a
 
 # ---------- Rescheduling ----------
 
-def test_rescheduling_moves_the_appointment_in_one_step(client, api_db):
-    headers = login_as(client, api_db, "P-1001")
+def test_rescheduling_moves_the_appointment_in_one_step(client, api_db, login):
+    headers = login(client, api_db, "P-1001")
     new_time = free_slots(client, "dr-elena-rivera", day="2026-11-05")[0]
     proposal = reschedule(client, headers, "A-0001", new_time).json()
     assert proposal["replaces_appointment_id"] == "A-0001" and proposal["late_fee_usd"] == 0
@@ -255,9 +244,9 @@ def test_rescheduling_moves_the_appointment_in_one_step(client, api_db):
     assert "appointment.reschedule" in audit_actions(api_db)
 
 
-def test_a_late_reschedule_costs_the_late_cancellation_fee(client, api_db):
+def test_a_late_reschedule_costs_the_late_cancellation_fee(client, api_db, login):
     # The clinic's policy (clinic.json): a late reschedule counts as a late cancellation.
-    headers = login_as(client, api_db, "P-1015")
+    headers = login(client, api_db, "P-1015")
     proposal = reschedule(client, headers, "A-0015", free_slots(client, "dr-chidi-okafor", day="2026-10-28")[0]).json()
     assert proposal["late_fee_usd"] == 25 and "$25" in proposal["summary"]
 
@@ -265,8 +254,8 @@ def test_a_late_reschedule_costs_the_late_cancellation_fee(client, api_db):
     assert appointment(api_db, "A-0015").cancellation_fee_usd == 25
 
 
-def test_rescheduling_works_even_at_the_booking_limit(client, api_db):
-    headers = login_as(client, api_db, "P-1010")  # already has the maximum of 3 upcoming appointments
+def test_rescheduling_works_even_at_the_booking_limit(client, api_db, login):
+    headers = login(client, api_db, "P-1010")  # already has the maximum of 3 upcoming appointments
     assert propose(client, headers, free_slots(client)[0]).json()["error"]["code"] == "booking_limit_reached"
 
     new_time = free_slots(client, "dr-maya-chen", day="2026-11-11")[0]
@@ -275,20 +264,20 @@ def test_rescheduling_works_even_at_the_booking_limit(client, api_db):
     assert confirm(client, headers, proposal.json()["proposal_id"]).status_code == 200
 
 
-def test_an_appointment_can_move_to_a_time_overlapping_its_old_one(client, api_db):
+def test_an_appointment_can_move_to_a_time_overlapping_its_old_one(client, api_db, login):
     # A-0001 is 10:00 on 2 Nov. Moving it 15 minutes later overlaps its own old time, which is fine.
-    headers = login_as(client, api_db, "P-1001")
+    headers = login(client, api_db, "P-1001")
     proposal = reschedule(client, headers, "A-0001", "2026-11-02T10:15")
     assert proposal.status_code == 201
     assert confirm(client, headers, proposal.json()["proposal_id"]).status_code == 200
 
 
-def test_if_the_new_time_is_taken_meanwhile_the_old_appointment_is_kept(client, api_db):
-    headers = login_as(client, api_db, "P-1001")
+def test_if_the_new_time_is_taken_meanwhile_the_old_appointment_is_kept(client, api_db, login):
+    headers = login(client, api_db, "P-1001")
     new_time = free_slots(client, "dr-elena-rivera", day="2026-11-05")[0]
     proposal_id = reschedule(client, headers, "A-0001", new_time).json()["proposal_id"]
 
-    someone_else = login_as(client, api_db, "P-1020")  # takes that time first
+    someone_else = login(client, api_db, "P-1020")  # takes that time first
     confirm(client, someone_else, propose(client, someone_else, new_time, doctor_id="dr-elena-rivera")
             .json()["proposal_id"])
 
@@ -297,8 +286,8 @@ def test_if_the_new_time_is_taken_meanwhile_the_old_appointment_is_kept(client, 
     assert appointment(api_db, "A-0001").status == "booked"  # all or nothing: the old one was NOT cancelled
 
 
-def test_a_cancelled_appointment_cant_be_rescheduled(client, api_db):
-    headers = login_as(client, api_db, "P-1001")
+def test_a_cancelled_appointment_cant_be_rescheduled(client, api_db, login):
+    headers = login(client, api_db, "P-1001")
     client.post("/api/me/appointments/A-0001/cancel", headers=headers)
     response = reschedule(client, headers, "A-0001", free_slots(client, "dr-elena-rivera", day="2026-11-05")[0])
     assert response.status_code == 409 and response.json()["error"]["code"] == "invalid_transition"
@@ -306,16 +295,16 @@ def test_a_cancelled_appointment_cant_be_rescheduled(client, api_db):
 
 # ---------- Cancelling ----------
 
-def test_the_fee_is_shown_before_cancelling(client, api_db):
-    free = client.get("/api/me/appointments/A-0001/cancellation", headers=login_as(client, api_db, "P-1001")).json()
-    late = client.get("/api/me/appointments/A-0015/cancellation", headers=login_as(client, api_db, "P-1015")).json()
+def test_the_fee_is_shown_before_cancelling(client, api_db, login):
+    free = client.get("/api/me/appointments/A-0001/cancellation", headers=login(client, api_db, "P-1001")).json()
+    late = client.get("/api/me/appointments/A-0015/cancellation", headers=login(client, api_db, "P-1015")).json()
     assert (free["late"], free["fee_usd"]) == (False, 0)
     assert (late["late"], late["fee_usd"]) == (True, 25) and "$25" in late["message"]
     assert appointment(api_db, "A-0015").status == "booked"  # looking changes nothing
 
 
-def test_cancelling_records_the_fee_and_can_only_happen_once(client, api_db):
-    headers = login_as(client, api_db, "P-1015")
+def test_cancelling_records_the_fee_and_can_only_happen_once(client, api_db, login):
+    headers = login(client, api_db, "P-1015")
     response = client.post("/api/me/appointments/A-0015/cancel", headers=headers)
 
     assert response.json()["late_fee_usd"] == 25
@@ -325,7 +314,7 @@ def test_cancelling_records_the_fee_and_can_only_happen_once(client, api_db):
     assert again.status_code == 409
 
 
-def test_nobody_can_cancel_someone_elses_appointment(client, api_db):
-    response = client.post("/api/me/appointments/A-0001/cancel", headers=login_as(client, api_db, "P-1019"))
+def test_nobody_can_cancel_someone_elses_appointment(client, api_db, login):
+    response = client.post("/api/me/appointments/A-0001/cancel", headers=login(client, api_db, "P-1019"))
     assert response.status_code == 404
     assert appointment(api_db, "A-0001").status == "booked"

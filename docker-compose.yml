@@ -1,8 +1,15 @@
-# Local development services for CareVoice AI.
+# Services for CareVoice AI.
 #
-#   docker compose up -d      start PostgreSQL in the background
+#   docker compose up -d      start PostgreSQL in the background (for development: you run the server yourself)
 #   docker compose down       stop it (the data is kept in the "pgdata" volume)
 #   docker compose down -v    stop it AND delete all data (re-create with: alembic upgrade head + seed.py)
+#
+# The whole app in containers (the "app" profile; set CAREVOICE_SECRET_KEY in .env first):
+#   docker compose --profile app up -d --build            build and start PostgreSQL + the app
+#   docker compose --profile app run --rm app python seed.py                  load the synthetic hospital data
+#   docker compose --profile app run --rm app python create_admin.py EMAIL "Name"   the first admin account
+#   open http://localhost:8020
+# Ollama keeps running on this computer (outside Docker); the app reaches it through host.docker.internal.
 #
 # The password is for local development only. Nothing here is exposed beyond this computer.
 
@@ -24,5 +31,29 @@ services:
       timeout: 3s
       retries: 10
 
+  app:
+    profiles: ["app"]  # only started with --profile app
+    build: .
+    image: carevoice-ai:latest
+    container_name: carevoice-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      CAREVOICE_ENVIRONMENT: production
+      CAREVOICE_DATABASE_URL: postgresql+psycopg://carevoice:carevoice-local-dev@postgres:5432/carevoice
+      CAREVOICE_SECRET_KEY: ${CAREVOICE_SECRET_KEY:-}  # from .env; the app refuses to start without 32+ characters
+      CAREVOICE_OLLAMA_URL: http://host.docker.internal:11434
+      CAREVOICE_CORS_ORIGINS: '["http://localhost:8020","http://127.0.0.1:8020"]'
+      CAREVOICE_NOW: ${CAREVOICE_NOW:-}  # e.g. 2026-10-20T12:00 to match the synthetic data; empty = real time
+    extra_hosts:
+      - "host.docker.internal:host-gateway"  # needed on Linux; Docker Desktop provides it already
+    ports:
+      - "127.0.0.1:8020:8000"  # 8000 and 8010 are already used on this computer
+    volumes:
+      - ./data/chroma:/app/data/chroma  # the knowledge base built on this computer by ingest.py
+      - models:/home/carevoice/.cache/huggingface  # the speech-to-text model, downloaded once
+
 volumes:
   pgdata:
+  models:
