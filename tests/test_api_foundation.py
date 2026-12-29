@@ -127,11 +127,12 @@ def test_not_ready_names_the_broken_part_without_its_details(monkeypatch):
     assert "password" not in response.text
 
 
-# ---------- Development-only endpoints ----------
-
-def test_dev_sign_in_exists_in_development():
-    assert "/api/dev/sign-in" in app.openapi()["paths"]
-
+# ---------- Production safety ----------
 
 def test_production_is_not_development():
-    assert not Settings(environment="production").is_development
+    assert not Settings(environment="production", secret_key="x" * 40).is_development
+
+
+def test_production_refuses_to_start_without_a_secret_key():
+    with pytest.raises(ValidationError, match="SECRET_KEY"):
+        Settings(environment="production", secret_key="")

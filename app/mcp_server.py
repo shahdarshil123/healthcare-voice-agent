@@ -4,10 +4,10 @@ MCP (Model Context Protocol) is a standard way to offer an AI a set of tools: na
 inputs and structured results. The tools contain no business rules of their own: every rule lives in
 app/appointments.py and app/proposals.py, and the database has the final say on overlaps.
 
-Who is asking comes ONLY from the signed session token in the HTTP "Authorization: Bearer <token>" header
-(issued by /dev/sign-in, see app/main.py), never from a tool argument. A `patient_id` argument means "whose
-appointment", and is checked against the signed-in person on every call (themselves, or a child under 18 they
-are the guardian of).
+Who is asking comes ONLY from the login's access token in the HTTP "Authorization: Bearer <token>" header (the
+same token /api/auth/login returns, checked against the database on every call), never from a tool argument.
+A `patient_id` argument means "whose appointment", and is checked against the signed-in person on every call
+(themselves, or a child under 18 they are the guardian of).
 
 Every tool answers {"status": "ok", ...} or {"status": "error", "code": ..., "message": ...}.
 
@@ -30,7 +30,7 @@ from app.appointments import (
     HOSPITAL_TIME_ZONE,
     Actor,
     AppointmentError,
-    actor_from_token,
+    actor_for_user,
     find_next_available,
     get_appointment,
     list_upcoming_appointments,
@@ -44,7 +44,9 @@ from app.database import session_factory
 from app.doctors import DEPARTMENT_NAMES, get_doctor, resolve_name
 from app.models import Appointment
 from app.proposals import confirm_booking, propose_booking
-from app.sessions import InvalidSession
+from app.audit import record
+from app.auth import user_from_access_token
+from app.security import InvalidSession
 
 logger = logging.getLogger("carevoice.tools")
 
@@ -95,13 +97,14 @@ def answers_with_status(tool):
     return wrapper
 
 
-def signed_in_actor(ctx: Context, now: datetime) -> Actor:
-    """The person whose valid session token came with this request."""
+def signed_in_actor(ctx: Context) -> Actor:
+    """The patient whose valid access token came with this request (checked against the database every time)."""
     header = (ctx.headers or {}).get("authorization", "")
     scheme, _, token = header.partition(" ")
     if scheme.lower() != "bearer" or not token.strip():
         raise InvalidSession("Please sign in first: this needs a session token.")
-    return actor_from_token(token.strip(), now)
+    with database() as session:
+        return actor_for_user(user_from_access_token(session, token.strip()))
 
 
 def in_hospital_time(moment: datetime) -> datetime:
@@ -209,7 +212,7 @@ def get_doctor_availability(
 def list_my_appointments(ctx: Context) -> dict[str, Any]:
     """The signed-in patient's upcoming appointments, and those of any child under 18 they are the guardian of."""
     now = current_time()
-    actor = signed_in_actor(ctx, now)
+    actor = signed_in_actor(ctx)
     with database() as session:
         return {"appointments": [describe_appointment(appointment)
                                  for appointment in list_upcoming_appointments(session, actor, now)]}
@@ -220,7 +223,7 @@ def list_my_appointments(ctx: Context) -> dict[str, Any]:
 def get_appointment_details(appointment_id: AppointmentId, ctx: Context) -> dict[str, Any]:
     """One appointment of the signed-in patient (or their child under 18)."""
     now = current_time()
-    actor = signed_in_actor(ctx, now)
+    actor = signed_in_actor(ctx)
     with database() as session:
         return {"appointment": describe_appointment(get_appointment(session, actor, appointment_id, now))}
 
@@ -228,7 +231,7 @@ def get_appointment_details(appointment_id: AppointmentId, ctx: Context) -> dict
 # Not read-only: it remembers the proposal (but books nothing).
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False))
 @answers_with_status
-def propose_appointment(
+def propose_appointment(  # pylint: disable=too-many-positional-arguments  # agents send them by name, as JSON
     doctor_id: DoctorId,
     appointment_type: AppointmentType,
     starts_at: Annotated[datetime, Field(description="A free start time from get_doctor_availability, "
@@ -243,7 +246,7 @@ def propose_appointment(
     If the user clearly says yes to the summary, call create_appointment with the proposal_id.
     """
     now = current_time()
-    actor = signed_in_actor(ctx, now)
+    actor = signed_in_actor(ctx)
     with database() as session:
         proposal = propose_booking(session, actor, patient_id=patient_id or actor.patient_id, doctor_id=doctor_id,
                                    appointment_type=appointment_type, starts_at=in_hospital_time(starts_at),
@@ -274,10 +277,12 @@ def create_appointment(
     Sending the same proposal_id again returns the same booking instead of booking twice.
     """
     now = current_time()
-    actor = signed_in_actor(ctx, now)
-    with database.begin() as session:  # one transaction: committed only if everything succeeded
-        return {"booked": True, "appointment": describe_appointment(confirm_booking(session, actor, proposal_id,
-                                                                                    now))}
+    actor = signed_in_actor(ctx)
+    with database() as session, session.begin():  # one transaction: committed only if everything succeeded
+        appointment = confirm_booking(session, actor, proposal_id, now)
+        record(session, "appointment.create", actor_user_id=actor.user_id, target_type="appointment",
+               target_id=appointment.id, via="mcp", patient_id=appointment.patient_id)
+        return {"booked": True, "appointment": describe_appointment(appointment)}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
@@ -289,8 +294,10 @@ def cancel_appointment(appointment_id: AppointmentId, ctx: Context) -> dict[str,
     Cancelling with less notice than the policy requires has a fee: tell the user the policy first.
     """
     now = current_time()
-    actor = signed_in_actor(ctx, now)
-    with database.begin() as session:
+    actor = signed_in_actor(ctx)
+    with database() as session, session.begin():
         cancellation = cancel_booking(session, actor, appointment_id, now)
+        record(session, "appointment.cancel", actor_user_id=actor.user_id, target_type="appointment",
+               target_id=appointment_id, via="mcp", late_fee_usd=cancellation.fee_usd)
         return {"cancelled": True, "late_cancellation_fee_usd": cancellation.fee_usd,
                 "appointment": describe_appointment(cancellation.appointment)}

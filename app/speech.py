@@ -1,5 +1,6 @@
 """Speech-to-text: turn recorded audio into text with Whisper."""
 
+import functools
 import time
 from typing import BinaryIO
 
@@ -32,16 +33,10 @@ class AudioError(Exception):
     """Raised when the audio can't be read (for example, a damaged or empty file)."""
 
 
-# The loaded model is kept here so it's only loaded once.
-_model = None
-
-
+@functools.cache  # remembers the result: the model is loaded on the first call, then reused
 def get_model() -> WhisperModel:
     """Load the Whisper model the first time it's needed, then reuse it."""
-    global _model
-    if _model is None:
-        _model = WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
-    return _model
+    return WhisperModel(MODEL_NAME, device="cpu", compute_type="int8")
 
 
 def transcribe(audio: str | BinaryIO) -> dict:

@@ -164,7 +164,7 @@ def test_simultaneous_requests_for_one_slot_produce_exactly_one_booking(db_engin
         assert outcomes.count("booked") == 1, outcomes
         assert set(outcomes) == {"booked", "slot_unavailable"}, outcomes
     finally:  # this test commits for real, so clean up after itself
-        with session_factory.begin() as session:
+        with session_factory() as session, session.begin():
             session.execute(delete(Appointment).where(Appointment.doctor_id == "dr-olivia-hart",
                                                       Appointment.starts_at == at("2026-10-28 09:00")))
         engine.dispose()

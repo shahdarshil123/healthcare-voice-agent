@@ -42,7 +42,7 @@ class ProposalNotFound(AppointmentError):
 
 
 @dataclass(frozen=True)
-class Proposal:
+class Proposal:  # pylint: disable=too-many-instance-attributes  # a record of every detail that will be booked
     """An appointment that passed every check but is NOT booked yet."""
 
     proposal_id: str
@@ -64,6 +64,7 @@ _lock = threading.Lock()  # the MCP server runs tools in worker threads
 
 def propose_booking(session: Session, actor: Actor, *, patient_id: str, doctor_id: str, appointment_type: str,
                     starts_at: datetime, now: datetime, mode: str = "in_person") -> Proposal:
+    # pylint: disable=too-many-locals  # each local is one checked detail of the proposal
     """Check a booking without making it. Raises the same AppointmentErrors create_appointment() would."""
     if starts_at.tzinfo is None or now.tzinfo is None:
         raise ValueError("starts_at and now must include a time zone")

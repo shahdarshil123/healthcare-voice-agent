@@ -12,6 +12,7 @@ Where things live:
     app/config.py      settings          app/errors.py       one error format for every endpoint
     app/middleware.py  request IDs, logs app/api/*.py        the endpoints, grouped by area
     app/assistant.py   answering         app/appointments.py booking rules
+    app/auth.py        accounts, logins  app/api/deps.py     who is logged in, and which roles may do what
 """
 
 import logging
@@ -20,7 +21,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import assistant, dev, system
+from app.api import admin, assistant, auth, system
 from app.config import settings
 from app.errors import install_error_handlers
 from app.mcp_server import server as mcp_server
@@ -50,7 +51,7 @@ install_request_logging(app)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,  # only our own frontend, never "*"
-    allow_credentials=True,  # Part B's login cookie needs this
+    allow_credentials=True,  # lets the browser send the login (refresh) cookie
     allow_methods=["*"],
     allow_headers=["*"],
     expose_headers=["X-Request-ID"],
@@ -58,7 +59,7 @@ app.add_middleware(
 install_error_handlers(app)
 
 app.include_router(system.router)
+app.include_router(auth.router)
 app.include_router(assistant.router)
-if settings.is_development:
-    app.include_router(dev.router)  # never in production
+app.include_router(admin.router)
 app.mount("/mcp", mcp_app)

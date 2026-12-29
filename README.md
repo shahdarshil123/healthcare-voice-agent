@@ -22,7 +22,9 @@ models, and all hospital data is **fictional** (Brightwater Community Hospital, 
 | **Real availability** | "Is Dr. Patel free on Monday morning?" attaches the doctor's *actual* free slots from PostgreSQL. Code works out the times; the model only words them. |
 | **Appointment system** | PostgreSQL tables for doctors, patients, shifts and appointments. Database constraints prevent double booking, even under simultaneous requests. |
 | **MCP tools for AI agents** | 8 tools (search doctors, availability, propose / confirm / cancel appointment, …) served over the Model Context Protocol at `/mcp/`. |
-| **Safe booking** | The patient's identity comes from a **signed session token**, never from the AI. Booking takes **two steps** (propose, then confirm), so the AI can't book without the user saying yes. |
+| **Safe booking** | The patient's identity comes from their **login**, never from the AI. Booking takes **two steps** (propose, then confirm), so the AI can't book without the user saying yes. |
+| **Accounts and roles** | Patient, staff and admin accounts. Argon2 password hashing, short-lived JWT access tokens, rotating refresh tokens in an HttpOnly cookie, account lockout, rate limiting, and role checks (RBAC) on every protected endpoint. |
+| **Audit log** | Logins, failed attempts, lockouts, password changes, bookings and cancellations are recorded. PostgreSQL itself makes the log append-only. |
 | **Evaluations** | Automated tests for entity detection and answer quality (safety, grounding, refusals, booking, availability). |
 
 ---
@@ -46,7 +48,7 @@ flowchart LR
         LLM["LLM client<br/>app/llm.py"]
         Mem["Conversation memory<br/>app/conversations.py"]
         Book["Booking rules<br/>appointments.py · proposals.py"]
-        Sess["Signed sessions<br/>app/sessions.py"]
+        Sess["Accounts and logins<br/>auth.py · security.py<br/>RBAC: api/deps.py"]
     end
 
     subgraph Local["Local services"]
@@ -68,7 +70,8 @@ flowchart LR
     Pipe --> LLM --> Ollama
 
     Agent -- "Bearer token" --> MCP
-    API -- "issues token" --> Sess
+    API -- "login: JWT + refresh cookie" --> Sess
+    Sess --> PG
     MCP --> Sess
     MCP --> Book --> PG
 
@@ -106,8 +109,8 @@ sequenceDiagram
     participant T as MCP tools
     participant DB as PostgreSQL
 
-    U->>T: /api/dev/sign-in (patient ID + date of birth)
-    T-->>U: signed session token (15 min)
+    U->>T: POST /api/auth/login (email + password)
+    T-->>U: access token (JWT, 15 min) + refresh cookie
     A->>T: propose_appointment(doctor, time) + token
     T->>DB: check rules and that the slot is free
     T-->>A: proposal_id + summary
@@ -120,7 +123,7 @@ sequenceDiagram
 
 Key safety rules:
 
-- **Identity never comes from the AI.** Tools read who the user is from the signed `Authorization: Bearer` token, and check it on every call.
+- **Identity never comes from the AI.** Tools read who the user is from the login's `Authorization: Bearer` token, and check it against the database on every call (a disabled account or a changed password stops it at once).
 - **The AI can't confirm on its own.** `create_appointment` only accepts a `proposal_id`, and the details can't change between proposing and confirming.
 - **Confirming twice books once.** The proposal ID is also the idempotency key.
 - **The database has the final say.** PostgreSQL constraints prevent overlaps, even if two requests arrive at once.
@@ -137,6 +140,7 @@ Key safety rules:
 | Speech-to-text | faster-whisper (`base.en`, CPU int8) |
 | Database | PostgreSQL 16 (Docker), SQLAlchemy 2, Alembic |
 | AI tools | MCP (`mcp` 2.3), streamable HTTP |
+| Security | Argon2 (argon2-cffi), JWT (PyJWT), HttpOnly refresh cookies, RBAC |
 | Tooling | uv, pytest, pylint |
 
 ---
@@ -152,8 +156,14 @@ app/
   api/                    The endpoints, one router per area
     system.py             /, /health, /ready
     assistant.py          /api/chat, /api/voice-chat, /api/transcribe
-    dev.py                /api/dev/sign-in (development only)
+    auth.py               /api/auth/* (register, login, refresh, logout, me, change-password)
+    admin.py              /api/admin/* (admin only)
+    deps.py               RBAC: CurrentUser, PatientUser, StaffUser, AdminUser
   assistant.py            The answer pipeline: search + lookups + LLM
+  security.py             Password hashing (Argon2), access tokens (JWT), refresh tokens
+  auth.py                 Register, login + lockout, refresh rotation, logout, change password
+  audit.py                The audit log (append-only)
+  rate_limit.py           Per-IP limits for login and sign-up
   speech.py               Speech-to-text with Whisper
   llm.py                  System prompt and calls to Qwen3 through Ollama
   knowledge.py            ChromaDB search over hospital documents
@@ -166,7 +176,6 @@ app/
   database.py, models.py  PostgreSQL connection and tables
   appointments.py         Booking rules: who may book / view / cancel what
   proposals.py            Two-step booking (propose, then confirm)
-  sessions.py             Signed, short-lived session tokens
   mcp_server.py           The MCP tools for AI agents
 alembic/                  Database migrations
 data/
@@ -177,6 +186,7 @@ docs/appointments.md      Design notes for the appointment system
 frontend/index.html       Simple chat and voice page
 tests/                    pytest suite
 ingest.py, seed.py        Load documents into ChromaDB / data into PostgreSQL
+create_admin.py           Create the first admin (or a staff) account
 evaluate_answers.py       Evaluate the full answer pipeline
 evaluate_entities.py      Evaluate doctor / department detection
 ```
@@ -201,13 +211,16 @@ docker compose up -d
 uv run alembic upgrade head
 uv run python seed.py
 
-# 4. Load the hospital documents into the knowledge base
+# 4. Create your admin account (you'll be asked for a password)
+uv run python create_admin.py admin@example.com "Your Name"
+
+# 5. Load the hospital documents into the knowledge base
 uv run python ingest.py
 
-# 5. (Optional) Change settings: copy .env.example to .env and edit it
+# 6. (Optional) Change settings: copy .env.example to .env and edit it
 cp .env.example .env
 
-# 6. Start the server
+# 7. Start the server
 uv run fastapi dev app/main.py --port 8010
 ```
 
@@ -223,8 +236,23 @@ Open http://127.0.0.1:8010 for the chat page, or http://127.0.0.1:8010/docs for 
 | POST | `/api/chat` | Text message in, reply out (`message`, optional `conversation_id`) |
 | POST | `/api/voice-chat` | Audio file in, transcript + reply out |
 | POST | `/api/transcribe` | Audio file in, transcript out |
-| POST | `/api/dev/sign-in` | **Development only.** Sign in as a fictional patient, get a session token |
+| POST | `/api/auth/register` | Patient sign-up: email + password, linked by patient ID + date of birth |
+| POST | `/api/auth/login` | Email + password → access token (JSON) + refresh cookie |
+| POST | `/api/auth/refresh` | New access token from the refresh cookie (the cookie is rotated) |
+| POST | `/api/auth/logout` | Revoke this login |
+| GET | `/api/auth/me` | The logged-in user |
+| POST | `/api/auth/change-password` | Change password; logs out every other device |
+| GET | `/api/admin/audit-log` | **Admin only.** The audit log, filterable and paginated |
 | — | `/mcp/` | MCP server (streamable HTTP) |
+
+Protected endpoints need `Authorization: Bearer <access_token>`. In `/docs`, click **Authorize** and paste
+the token from `/api/auth/login`.
+
+| Role | Can |
+|---|---|
+| `patient` | Their own profile and appointments (and their child's, while under 18) |
+| `staff` | The clinic's schedule and all appointments (Part D) |
+| `admin` | Everything staff can, plus user accounts and the audit log |
 
 Every error has the same shape, and every response carries an `X-Request-ID` header that matches the server log:
 
@@ -239,7 +267,7 @@ Every error has the same shape, and every response carries an `X-Request-ID` hea
 | `list_departments` | no | All departments |
 | `search_doctors` | no | Doctors by name or department |
 | `get_doctor_availability` | no | Free slots for a doctor on a date |
-| `list_my_appointments` | yes | The signed-in patient's appointments |
+| `list_my_appointments` | yes (patient login) | The signed-in patient's appointments |
 | `get_appointment_details` | yes | One appointment |
 | `propose_appointment` | yes | Check a booking and return a `proposal_id` + summary |
 | `create_appointment` | yes | Book a confirmed `proposal_id` |
@@ -273,6 +301,9 @@ Reports are saved in `data/evaluation/reports/`.
 - [x] Phase 1–3: Speech-to-text, local LLM chat, RAG over hospital documents, entity lookups, evaluations
 - [x] Phase 4: PostgreSQL appointment system with database-enforced rules
 - [x] Phase 5: MCP tools, signed sessions, two-step booking
+- [x] Backend foundation A: config, global error handling, request IDs, routers, `/ready`
+- [x] Backend foundation B: accounts, login, RBAC, lockout, rate limiting, audit log
+- [ ] Backend foundation C–F: patient API, admin/staff API, React frontend, Docker + CI
 - [ ] Phase 6: Agent orchestrator (LangGraph): route questions to RAG and bookings to a tool-using booking agent; structured booking state; ask about ambiguous dates
 - [ ] Phase 7: Redis session memory (conversations and proposals survive restarts)
 - [ ] Phase 8: Text-to-speech and real-time voice over WebSockets

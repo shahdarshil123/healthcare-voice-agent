@@ -10,6 +10,7 @@ CAREVOICE_ENVIRONMENT=prodution stops the server with a clear message instead of
 
 from typing import Literal
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,9 +23,18 @@ class Settings(BaseSettings):
     # PostgreSQL. The default matches docker-compose.yml.
     database_url: str = "postgresql+psycopg://carevoice:carevoice-local-dev@127.0.0.1:5432/carevoice"
 
-    # The secret used to sign session tokens. Empty means "make a random one each time the server starts"
-    # (every token then stops working on restart, which is fine for development).
-    session_secret: str = ""
+    # The secret that signs login tokens. Empty means "make a random one each time the server starts" (everyone
+    # is then logged out on restart: fine for development, refused in production; see the check below).
+    secret_key: str = ""
+
+    # How long a login lasts. The access token is sent with every request and can't be revoked before it expires,
+    # so it is short. The refresh token (in a cookie) gets new access tokens, and CAN be revoked (logout).
+    access_token_minutes: int = Field(default=15, ge=1, le=60)
+    refresh_token_days: int = Field(default=7, ge=1, le=30)
+
+    # Account lockout: after this many wrong passwords in a row, the account is locked for a while.
+    max_failed_logins: int = 5
+    lockout_minutes: int = 15
 
     # Ollama runs the language model and the embedding model.
     ollama_url: str = "http://127.0.0.1:11434"
@@ -37,6 +47,12 @@ class Settings(BaseSettings):
     @property
     def is_development(self) -> bool:
         return self.environment == "development"
+
+    @model_validator(mode="after")
+    def production_needs_a_real_secret(self):
+        if self.environment == "production" and len(self.secret_key) < 32:
+            raise ValueError("CAREVOICE_SECRET_KEY must be set to at least 32 random characters in production.")
+        return self
 
 
 # Created once, when the server starts, and imported everywhere: from app.config import settings

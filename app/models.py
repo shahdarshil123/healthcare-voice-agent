@@ -7,6 +7,9 @@ so that no bug, script, or simultaneous request can break them:
 - an appointment's doctor must exist and belong to the appointment's department;
 - only fictional contact details can be stored (a guardrail against real patient data).
 
+Accounts (users, refresh_tokens, audit_log) follow the same idea: a patient account must be linked to exactly
+one patient record, emails are unique regardless of capital letters, and the audit log can only grow.
+
 Changing these models requires a new Alembic migration (see alembic/versions/).
 """
 
@@ -21,6 +24,7 @@ from sqlalchemy import (
     ForeignKey,
     ForeignKeyConstraint,
     Index,
+    BigInteger,
     Integer,
     Sequence,
     SmallInteger,
@@ -30,11 +34,12 @@ from sqlalchemy import (
     func,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, TSTZRANGE, ExcludeConstraint, Range
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, TSTZRANGE, ExcludeConstraint, Range
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 APPOINTMENT_STATUSES = ("booked", "cancelled", "completed", "no_show")
 APPOINTMENT_MODES = ("in_person", "telehealth")
+USER_ROLES = ("patient", "staff", "admin")
 
 
 class Base(DeclarativeBase):
@@ -174,3 +179,66 @@ class Appointment(Base):
         Index("ix_appointments_patient_status", "patient_id", "status"),
         Index("ix_appointments_doctor_start", "doctor_id", "starts_at"),
     )
+
+
+# ---------- Accounts and security ----------
+
+class User(Base):
+    """A login account. Patients are linked to their patient record; staff and admins are not."""
+
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    email: Mapped[str] = mapped_column(String(254), unique=True)  # always stored in lowercase
+    password_hash: Mapped[str] = mapped_column(String(255))  # Argon2: the password itself is never stored
+    full_name: Mapped[str] = mapped_column(String(200))
+    role: Mapped[str] = mapped_column(String(10))
+    patient_id: Mapped[str | None] = mapped_column(ForeignKey("patients.id"), unique=True)  # one account per patient
+    is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    # Part of every access token. Raising it (password change, account disabled) makes all its tokens invalid.
+    token_version: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    failed_login_attempts: Mapped[int] = mapped_column(SmallInteger, server_default=text("0"))
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (
+        CheckConstraint(f"role IN {USER_ROLES}", name="valid_role"),
+        CheckConstraint("email = lower(email)", name="email_is_lowercase"),
+        # A patient account MUST be linked to a patient record; staff and admin accounts must NOT be.
+        CheckConstraint("(role = 'patient') = (patient_id IS NOT NULL)", name="only_patients_are_linked"),
+    )
+
+
+class RefreshToken(Base):
+    """A refresh token (kept in the browser's cookie). Only its SHA-256 hash is stored, never the token.
+
+    Tokens are rotated: each use replaces the token with a new one in the same "family". If an already-used
+    token comes back, someone copied it, so the whole family is revoked (everyone using it must log in again).
+    """
+
+    __tablename__ = "refresh_tokens"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    family_id: Mapped[str] = mapped_column(String(32), index=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AuditEvent(Base):
+    """One line of the audit log: who did what, when, to what, and whether it worked. Never updated or deleted."""
+
+    __tablename__ = "audit_log"
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    actor_user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"), index=True)  # None: system/anonymous
+    action: Mapped[str] = mapped_column(String(50), index=True)  # e.g. "auth.login", "appointment.cancel"
+    outcome: Mapped[str] = mapped_column(String(10))
+    target_type: Mapped[str | None] = mapped_column(String(30))
+    target_id: Mapped[str | None] = mapped_column(String(50))
+    ip_address: Mapped[str | None] = mapped_column(String(45))
+    request_id: Mapped[str | None] = mapped_column(String(64))
+    details: Mapped[dict] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+
+    __table_args__ = (CheckConstraint("outcome IN ('success', 'failure')", name="valid_outcome"),)

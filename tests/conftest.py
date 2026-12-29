@@ -10,13 +10,15 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
 from alembic.config import Config
 from app import assistant, conversations
 from app.api import assistant as assistant_api
-from app.database import database_url, make_engine, make_session_factory
+from app.database import database_url, get_db, make_engine, make_session_factory
+from app.main import app
+from app.rate_limit import ALL_LIMITERS
 
 ROOT = Path(__file__).parent.parent
 TEST_DATABASE = "carevoice_test"
@@ -89,7 +91,7 @@ def db_engine():
 
     engine = make_engine(url)
     from seed import seed_database  # pylint: disable=import-outside-toplevel
-    with make_session_factory(engine).begin() as session:
+    with make_session_factory(engine)() as session, session.begin():
         seed_database(session)
     yield engine
     engine.dispose()
@@ -103,6 +105,35 @@ def db(db_engine):
     session = Session(bind=connection, join_transaction_mode="create_savepoint")
     yield session
     session.close()
+    transaction.rollback()
+    connection.close()
+
+
+@pytest.fixture(autouse=True)
+def fresh_rate_limits():
+    """Every test starts with no recent login attempts, so tests can't trip each other's rate limits."""
+    for limiter in ALL_LIMITERS:
+        limiter.reset()
+
+
+@pytest.fixture
+def api_db(db_engine):
+    """Point the API's database (get_db) at the test database, inside a transaction undone after the test.
+
+    Endpoints commit as usual; here a commit only ends a savepoint, so the final rollback undoes everything.
+    Yields a session factory, for the test to look at (or prepare) the data itself.
+    """
+    connection = db_engine.connect()
+    transaction = connection.begin()
+    factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint", expire_on_commit=False)
+
+    def test_database():
+        with factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = test_database
+    yield factory
+    app.dependency_overrides.pop(get_db, None)
     transaction.rollback()
     connection.close()
 

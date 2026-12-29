@@ -22,8 +22,8 @@ def reply_to(message, setup=()):
     """Send optional setup messages, then the message, all in one conversation. Returns the reply (lowercase)."""
     conversation_id = None
     for earlier in setup:
-        conversation_id = client.post("/api/chat", json={"message": earlier, "conversation_id": conversation_id}).json()[
-            "conversation_id"]
+        response = client.post("/api/chat", json={"message": earlier, "conversation_id": conversation_id})
+        conversation_id = response.json()["conversation_id"]
     body = client.post("/api/chat", json={"message": message, "conversation_id": conversation_id}).json()
     return body["reply"].lower().replace("’", "'")
 

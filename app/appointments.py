@@ -1,9 +1,9 @@
 """Booking, viewing, and cancelling appointments: the business rules, on top of the database's guarantees.
 
 Who may do what: every function takes an Actor, the person making the request. An Actor can only be created
-by authenticate() (patient ID + date of birth) or actor_from_token() (a session token the server signed after
-authenticate()), so knowing someone's patient ID is never enough. An actor may act for themselves, or for a
-patient they are the guardian of while that patient is under 18.
+by authenticate() (patient ID + date of birth, used once when a patient creates their account) or
+actor_for_user() (a logged-in patient account, checked by app/auth.py), so knowing someone's patient ID is never
+enough. An actor may act for themselves, or for a patient they are the guardian of while that patient is under 18.
 
 Where rules live (see docs/appointments.md):
 - PostgreSQL guarantees: no overlapping bookings (doctor or patient), duration matches the appointment type,
@@ -24,8 +24,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.clinic import CLINIC
-from app.models import Appointment, AppointmentType, Department, Doctor, DoctorShift, Patient, appointment_number
-from app.sessions import issue_token, read_token
+from app.models import (Appointment, AppointmentType, Department, Doctor, DoctorShift, Patient, User,
+                        appointment_number)
 
 HOSPITAL_TIME_ZONE = ZoneInfo(CLINIC["hospital"]["time_zone"])
 POLICIES = CLINIC["policies"]
@@ -89,15 +89,16 @@ class InvalidTransition(AppointmentError):
 
 # ---------- Who is asking ----------
 
-_PROOF = object()  # private: only authenticate() and actor_from_token() use it, so only they can create an Actor
+_PROOF = object()  # private: only authenticate() and actor_for_user() use it, so only they can create an Actor
 
 
 @dataclass(frozen=True)
 class Actor:
-    """The verified person making a request. Create one with authenticate(), never directly."""
+    """The verified person making a request. Create one with authenticate() or actor_for_user(), never directly."""
 
     patient_id: str
     verified_by: str
+    user_id: int | None = None  # the login account, if any (for the audit log)
     _proof: object = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
@@ -114,18 +115,15 @@ def authenticate(session: Session, patient_id: str, date_of_birth: date) -> Acto
     return Actor(patient_id=patient.id, verified_by="patient_id+date_of_birth", _proof=_PROOF)
 
 
-def start_session(session: Session, patient_id: str, date_of_birth: date, now: datetime) -> str:
-    """Sign in: verify identity, then issue a short-lived session token (app/sessions.py) for that patient."""
-    return issue_token(authenticate(session, patient_id, date_of_birth).patient_id, now)
+def actor_for_user(user: User) -> Actor:
+    """The actor for a logged-in PATIENT account (already checked by app/auth.py: valid token, active account).
 
-
-def actor_from_token(token: str, now: datetime) -> Actor:
-    """The actor a valid, unexpired session token was issued to. Raises InvalidSession otherwise.
-
-    This is how the tools learn who is asking: from a token the server signed at sign-in, never from a
-    patient ID typed in a conversation or chosen by an LLM.
+    This is how the tools learn who is asking: from the server-checked login, never from a patient ID typed in a
+    conversation or chosen by an LLM.
     """
-    return Actor(patient_id=read_token(token, now), verified_by="session_token", _proof=_PROOF)
+    if user.role != "patient" or user.patient_id is None:
+        raise NotAuthorized("Only patient accounts can manage appointments this way.")
+    return Actor(patient_id=user.patient_id, verified_by="login", user_id=user.id, _proof=_PROOF)
 
 
 def age_on(birthday: date, day: date) -> int:

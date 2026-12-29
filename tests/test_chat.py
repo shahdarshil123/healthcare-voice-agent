@@ -176,7 +176,8 @@ def test_voice_chat_continues_an_existing_conversation(fake_speech, fake_llm):
 
 
 def test_voice_chat_does_not_call_the_model_when_nothing_was_heard(monkeypatch, fake_llm):
-    monkeypatch.setattr(assistant_api, "transcribe", lambda audio: {"text": "", "audio_seconds": 2.0, "processing_seconds": 0.1})
+    monkeypatch.setattr(assistant_api, "transcribe",
+                        lambda audio: {"text": "", "audio_seconds": 2.0, "processing_seconds": 0.1})
     response = upload_recording()
 
     assert response.status_code == 422

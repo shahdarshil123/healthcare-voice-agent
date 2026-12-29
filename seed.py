@@ -113,7 +113,7 @@ def seed_database(session: Session) -> dict:
 
 if __name__ == "__main__":
     session_factory = make_session_factory(make_engine())
-    with session_factory.begin() as db:  # one transaction: commits at the end, or rolls back everything on an error
+    with session_factory() as db, db.begin():  # one transaction: commits at the end, or undoes everything
         totals = seed_database(db)
     for table, count in totals.items():
         print(f"  {table:18} {count:>3} rows")

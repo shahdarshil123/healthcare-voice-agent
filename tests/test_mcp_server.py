@@ -14,17 +14,14 @@ from zoneinfo import ZoneInfo
 
 import httpx2
 import pytest
-from fastapi.testclient import TestClient
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app import main, mcp_server, proposals
-from app.api import dev
-from app.appointments import start_session
-from app.models import Appointment, Patient
-from app.sessions import issue_token
+from app.models import Appointment, AuditEvent, Patient, User
+from app.security import create_access_token, utc_now
 
 LA = ZoneInfo("America/Los_Angeles")
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=LA)  # the seed data's reference moment (a Tuesday, noon)
@@ -33,13 +30,12 @@ URL = "http://127.0.0.1:8010/mcp"
 
 @pytest.fixture
 def tool_db(db_engine, monkeypatch):
-    """Point the tools (and /dev/sign-in) at the test database, inside a transaction undone after the test."""
+    """Point the tools at the test database, inside a transaction undone after the test."""
     connection = db_engine.connect()
     transaction = connection.begin()
     # The tools commit their writes; here a "commit" only ends a savepoint, so the rollback below undoes it all.
     factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
     monkeypatch.setattr(mcp_server, "database", factory)
-    monkeypatch.setattr(dev, "session_factory", factory)  # /api/dev/sign-in
     monkeypatch.setattr(proposals, "_proposals", {})
     monkeypatch.setenv("CAREVOICE_NOW", NOW.replace(tzinfo=None).isoformat())
     yield factory
@@ -47,10 +43,27 @@ def tool_db(db_engine, monkeypatch):
     connection.close()
 
 
-def token_for(tool_db, patient_id: str) -> str:
-    """Sign in as a fictional patient, with their real (fictional) date of birth."""
-    with tool_db() as session:
-        return start_session(session, patient_id, session.get(Patient, patient_id).date_of_birth, NOW)
+def account_for(tool_db, patient_id: str, role: str = "patient") -> User:
+    """The login account of a fictional patient (created the first time). Logging in itself is tested in
+    test_auth.py; here we only need a valid account to make tokens for."""
+    with tool_db(expire_on_commit=False) as session:  # keep the values readable after the session closes
+        user = session.scalars(select(User).where(User.patient_id == patient_id)).one_or_none()
+        if user is None:
+            patient = session.get(Patient, patient_id)
+            user = User(email=f"{patient_id.lower()}@example.com", password_hash="not-used-here",
+                        full_name=f"{patient.first_name} {patient.last_name}", role=role, patient_id=patient_id,
+                        is_active=True, token_version=0, failed_login_attempts=0)
+            session.add(user)
+            session.commit()
+        return user
+
+
+def token_for(tool_db, account_patient_id: str, **token_changes) -> str:
+    """An access token for a patient's account, exactly as /api/auth/login would issue it."""
+    user = account_for(tool_db, account_patient_id)
+    claims = {"user_id": user.id, "role": user.role, "patient_id": user.patient_id,
+              "token_version": user.token_version, **token_changes}
+    return create_access_token(**claims)
 
 
 async def call_async(tool: str, arguments: dict, token: str | None):
@@ -179,9 +192,46 @@ def test_malformed_arguments_are_rejected_before_the_tool_runs(tool_db, tool, ar
     ("cancel_appointment", {"appointment_id": "A-0001"}),
 ])
 def test_patient_tools_refuse_without_a_valid_token(tool_db, tool, arguments):
-    expired = issue_token("P-1001", NOW - timedelta(hours=1))
+    expired = token_for(tool_db, "P-1001", now=utc_now() - timedelta(hours=1))
     for token in (None, "not-a-token", expired):
         assert call(tool, arguments, token)["code"] == "invalid_session", token
+
+
+def test_tools_refuse_a_disabled_account(tool_db):
+    token = token_for(tool_db, "P-1001")
+    with tool_db() as session:
+        session.get(User, account_for(tool_db, "P-1001").id).is_active = False
+        session.commit()
+    assert call("list_my_appointments", token=token)["code"] == "invalid_session"
+
+
+def test_tools_refuse_a_token_from_before_a_password_change(tool_db):
+    old_token = token_for(tool_db, "P-1001")
+    with tool_db() as session:
+        session.get(User, account_for(tool_db, "P-1001").id).token_version += 1  # what change_password does
+        session.commit()
+    assert call("list_my_appointments", token=old_token)["code"] == "invalid_session"
+
+
+def test_who_is_asking_comes_from_the_account_not_the_token_claims(tool_db):
+    # Even a (correctly signed) token naming another patient only ever acts for its own account's patient.
+    token = token_for(tool_db, "P-1001", patient_id="P-1005")
+    result = call("list_my_appointments", token=token)
+    assert "P-1005" not in {appointment["patient_id"] for appointment in result["appointments"]}
+
+
+def test_bookings_and_cancellations_are_audited(tool_db):
+    token = token_for(tool_db, "P-1019")
+    booked = call("create_appointment", {"proposal_id": propose(token, first_free_slot())["proposal_id"]}, token)
+    call("cancel_appointment", {"appointment_id": booked["appointment"]["appointment_id"]}, token)
+
+    with tool_db() as session:
+        events = session.scalars(select(AuditEvent).order_by(AuditEvent.id)).all()
+    assert [(event.action, event.target_id) for event in events] == [
+        ("appointment.create", booked["appointment"]["appointment_id"]),
+        ("appointment.cancel", booked["appointment"]["appointment_id"]),
+    ]
+    assert events[0].actor_user_id == account_for(tool_db, "P-1019").id
 
 
 def test_patients_see_their_own_appointments_only(tool_db):
@@ -305,15 +355,7 @@ def test_a_database_outage_is_reported_not_crashed(tool_db, monkeypatch):
     assert result["code"] == "service_unavailable"
 
 
-# ---------- The web server: sign-in, and the tools at /mcp/ ----------
-
-def test_sign_in_needs_the_right_date_of_birth(tool_db):
-    client = TestClient(main.app)
-    wrong = client.post("/api/dev/sign-in", json={"patient_id": "P-1001", "date_of_birth": "1968-04-12"})
-    right = client.post("/api/dev/sign-in", json={"patient_id": "P-1001", "date_of_birth": "1968-04-11"})
-    assert wrong.status_code == 401
-    assert right.status_code == 200 and right.json()["expires_in_minutes"] == 15
-    assert call("list_my_appointments", token=right.json()["token"])["status"] == "ok"
+# ---------- The web server: the tools at /mcp/ ----------
 
 
 def test_the_web_server_serves_the_tools_at_mcp(tool_db):

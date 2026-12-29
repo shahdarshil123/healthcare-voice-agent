@@ -28,9 +28,10 @@ class AppError(Exception):
     status_code = 400
     code = "bad_request"
 
-    def __init__(self, message: str):
+    def __init__(self, message: str, *, headers: dict[str, str] | None = None):
         super().__init__(message)
         self.message = message
+        self.headers = headers or {}  # e.g. {"Retry-After": "60"} on a 429
 
 
 class ServiceUnavailable(AppError):
@@ -38,6 +39,30 @@ class ServiceUnavailable(AppError):
 
     status_code = 503
     code = "service_unavailable"
+
+
+class NotAuthenticated(AppError):
+    """No valid login came with the request (401): the frontend should send the user to the login page."""
+
+    status_code = 401
+    code = "not_authenticated"
+
+
+class Forbidden(AppError):
+    """Logged in, but not allowed to do this (403): e.g. a patient opening an admin page."""
+
+    status_code = 403
+    code = "forbidden"
+
+
+class Conflict(AppError):
+    status_code = 409
+    code = "conflict"
+
+
+class TooManyRequests(AppError):
+    status_code = 429
+    code = "too_many_requests"
 
 
 def code_for(status_code: int) -> str:
@@ -56,7 +81,9 @@ def error_response(request: Request, status_code: int, code: str, message: str, 
 
 
 async def handle_app_error(request: Request, error: AppError) -> JSONResponse:
-    return error_response(request, error.status_code, error.code, error.message)
+    response = error_response(request, error.status_code, error.code, error.message)
+    response.headers.update(error.headers)
+    return response
 
 
 async def handle_http_exception(request: Request, error: StarletteHTTPException) -> JSONResponse:
