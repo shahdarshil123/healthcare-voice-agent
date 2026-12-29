@@ -222,6 +222,15 @@ export interface Source {
   section: string;
 }
 
+/** A change the assistant prepared (book, move or cancel). Nothing happens until the user confirms it. */
+export interface PendingAction {
+  action_id: string;
+  kind: "book" | "reschedule" | "cancel";
+  summary: string;
+  fee_usd: number;
+  expires_at: string;
+}
+
 export interface ChatReply {
   reply: string;
   sources: Source[];
@@ -231,4 +240,7 @@ export interface ChatReply {
   seconds?: number;
   transcript?: string;
   total_seconds?: number;
+  pending_action?: PendingAction | null;
+  /** Set when the reply is the server's answer to a confirmation: true if the change was made. */
+  action_done?: boolean | null;
 }

@@ -1,22 +1,33 @@
-import { Mic, Send, Square } from "lucide-react";
+import { CalendarCheck, Mic, Send, Square } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Button, Card, ErrorMessage, PageHeader, Textarea } from "@/components/ui";
 import { api } from "@/lib/api";
+import { useAuth } from "@/lib/auth";
 import { cn } from "@/lib/format";
-import type { ChatReply, Source } from "@/lib/types";
+import type { ChatReply, PendingAction, Source } from "@/lib/types";
 
 interface Message {
   role: "user" | "assistant";
   text: string;
   sources?: Source[];
+  /** A change the assistant prepared: shown as a card with Confirm / Not now until the user answers. */
+  action?: PendingAction;
+  actionOpen?: boolean;
 }
+
+const ACTION_TITLES = { book: "New appointment", reschedule: "Move appointment", cancel: "Cancel appointment" };
 
 /**
  * The CareVoice assistant: questions about the hospital, answered from its documents (RAG) and live availability.
  * Typed messages go to /api/chat; a voice recording goes to /api/voice-chat (speech-to-text, then the same answer).
  * The conversation ID lets the server remember earlier messages of this conversation.
+ *
+ * A signed-in patient can also book, move or cancel: the assistant PREPARES the change and the page shows it on a
+ * card. Nothing happens until the user presses Confirm (or answers "yes"); the server checks that, never the AI.
  */
 export function AssistantPage() {
+  const { user } = useAuth();
+  const isPatient = user?.role === "patient";
   const [messages, setMessages] = useState<Message[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
@@ -36,9 +47,16 @@ export function AssistantPage() {
   function received(reply: ChatReply, heard?: string) {
     setConversationId(reply.conversation_id);
     setMessages((before) => [
-      ...before,
+      // Only the newest prepared change can be confirmed: older cards close when a new reply arrives.
+      ...before.map((message) => ({ ...message, actionOpen: false })),
       ...(heard ? [{ role: "user" as const, text: heard }] : []),
-      { role: "assistant", text: reply.reply, sources: reply.sources },
+      {
+        role: "assistant",
+        text: reply.reply,
+        sources: reply.sources,
+        action: reply.pending_action ?? undefined,
+        actionOpen: Boolean(reply.pending_action),
+      },
     ]);
     const seconds = reply.total_seconds ?? reply.seconds;
     setTiming(`${seconds ?? "?"} s · ${reply.model} · prompt ${reply.prompt_version}`);
@@ -54,6 +72,28 @@ export function AssistantPage() {
     setBusy(true);
     try {
       received(await api.post<ChatReply>("/api/chat", { message: text, conversation_id: conversationId }));
+    } catch (problem) {
+      setError(problem);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  /** The card's buttons: the server makes (or forgets) exactly the change shown on that card. */
+  async function answerCard(action: PendingAction, button: "confirm" | "decline") {
+    if (busy || !conversationId) return;
+    setError(null);
+    setMessages((before) => [
+      ...before.map((message) => ({ ...message, actionOpen: false })),
+      { role: "user", text: button === "confirm" ? "Confirm" : "Not now" },
+    ]);
+    setBusy(true);
+    try {
+      received(
+        await api.post<ChatReply>(`/api/chat/actions/${action.action_id}/${button}`, {
+          conversation_id: conversationId,
+        }),
+      );
     } catch (problem) {
       setError(problem);
     } finally {
@@ -103,7 +143,11 @@ export function AssistantPage() {
     <>
       <PageHeader
         title="Assistant"
-        description="Ask about doctors, opening hours, insurance, preparing for a visit, or free appointment times."
+        description={
+          isPatient
+            ? "Ask about doctors, free times, or your appointments, or ask it to book, move, or cancel one for you."
+            : "Ask about doctors, opening hours, insurance, preparing for a visit, or free appointment times."
+        }
         action={
           messages.length > 0 && (
             <Button variant="secondary" size="sm" onClick={() => (setMessages([]), setConversationId(null), setTiming(""))}>
@@ -116,7 +160,9 @@ export function AssistantPage() {
         <div className="flex-1 space-y-3 overflow-y-auto p-5" aria-live="polite">
           {messages.length === 0 && (
             <p className="py-10 text-center text-sm text-slate-500">
-              Try: "Which cardiologists speak Spanish?" or "When is Dr. Patel free next week?"
+              {isPatient
+                ? 'Try: "When is my next appointment?" or "Book a follow-up with Dr. Chen next week."'
+                : 'Try: "Which cardiologists speak Spanish?" or "When is Dr. Patel free next week?"'}
             </p>
           )}
           {messages.map((message, index) => (
@@ -132,6 +178,14 @@ export function AssistantPage() {
                   <p className="mt-2 border-t border-slate-200 pt-1.5 text-xs text-slate-500">
                     Sources: {message.sources.map((s) => `${s.title} → ${s.section}`).join(" · ")}
                   </p>
+                )}
+                {message.action && (
+                  <ActionCard
+                    action={message.action}
+                    open={Boolean(message.actionOpen)}
+                    busy={busy}
+                    onAnswer={(button) => answerCard(message.action!, button)}
+                  />
                 )}
               </div>
             </div>
@@ -174,5 +228,41 @@ export function AssistantPage() {
         </form>
       </Card>
     </>
+  );
+}
+
+/** What the assistant prepared, with Confirm / Not now. The summary is written by the server, not the AI. */
+function ActionCard({
+  action,
+  open,
+  busy,
+  onAnswer,
+}: {
+  action: PendingAction;
+  open: boolean;
+  busy: boolean;
+  onAnswer: (button: "confirm" | "decline") => void;
+}) {
+  return (
+    <div className="mt-3 rounded-md border border-brand-200 bg-white p-3 text-slate-900" role="group"
+         aria-label={ACTION_TITLES[action.kind]}>
+      <p className="flex items-center gap-1.5 text-sm font-semibold">
+        <CalendarCheck className="h-4 w-4 text-brand-600" /> {ACTION_TITLES[action.kind]}: please check
+      </p>
+      <p className="mt-1 text-sm">{action.summary}</p>
+      {open ? (
+        <div className="mt-3 flex gap-2">
+          <Button size="sm" busy={busy} variant={action.kind === "cancel" ? "danger" : "primary"}
+                  onClick={() => onAnswer("confirm")}>
+            Confirm
+          </Button>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={() => onAnswer("decline")}>
+            Not now
+          </Button>
+        </div>
+      ) : (
+        <p className="mt-2 text-xs text-slate-500">This card is closed: see the replies below.</p>
+      )}
+    </div>
   );
 }

@@ -39,14 +39,31 @@ class Settings(BaseSettings):
     # Ollama runs the language model and the embedding model.
     ollama_url: str = "http://127.0.0.1:11434"
 
+    # How much text (in tokens, roughly 3/4 of a word each) the language model reads at once. Empty: 4096 for the
+    # pipeline (the size it was evaluated with) and 8192 for the agent, whose tool results need the room. One size
+    # per server: Ollama reloads the model whenever it changes. Measured: the size alone changes this small
+    # model's answers (pipeline booking answers: 92.5% right at 4096, 65% at 8192), so re-evaluate after changing it.
+    llm_context: int | None = Field(default=None, ge=2048, le=32768)
+
+    # How the chat assistant answers: "pipeline" (look things up, then ask the model once) or "agent" (the same,
+    # and the model may also use read-only tools to look up more; app/agent.py).
+    assistant_mode: Literal["pipeline", "agent"] = "pipeline"
+
     # Web pages allowed to call this API from a browser (CORS). 5173 is the React dev server (Part E).
     cors_origins: list[str] = ["http://localhost:5173", "http://127.0.0.1:5173"]
 
     log_level: str = "INFO"
+    # Also write CareVoice's own log lines (requests, answers, every agent step and tool call) to this file, one
+    # line each, so they can be searched or watched live. Empty: only the terminal. Rotated at 5 MB, 3 kept.
+    log_file: str = "logs/carevoice.log"
 
     # Freeze "now" at a moment (e.g. "2026-10-20T12:00", hospital time) to match the synthetic data, whose
     # appointments are in October-November 2026. Empty: the real clock. Login lifetimes always use the real clock.
     now: str = ""
+
+    @property
+    def context_tokens(self) -> int:
+        return self.llm_context or (8192 if self.assistant_mode == "agent" else 4096)
 
     @property
     def is_development(self) -> bool:

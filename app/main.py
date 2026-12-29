@@ -16,6 +16,8 @@ Where things live:
 """
 
 import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -28,8 +30,16 @@ from app.mcp_server import server as mcp_server
 from app.middleware import install_request_logging
 
 # Show our diagnostic log lines (e.g. "carevoice.retrieval") in the server's terminal.
-logging.basicConfig(level=settings.log_level, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+logging.basicConfig(level=settings.log_level, format=LOG_FORMAT)
 logging.getLogger("httpx").setLevel(logging.WARNING)  # hide httpx's line for every request it sends
+logging.getLogger("carevoice").setLevel(settings.log_level)
+if settings.log_file:
+    # One unwrapped line per event, whatever the terminal does with them (fastapi dev wraps long lines).
+    Path(settings.log_file).parent.mkdir(parents=True, exist_ok=True)
+    log_file = RotatingFileHandler(settings.log_file, maxBytes=5_000_000, backupCount=3, encoding="utf-8")
+    log_file.setFormatter(logging.Formatter(LOG_FORMAT))
+    logging.getLogger("carevoice").addHandler(log_file)
 
 # The MCP tools, as their own small web app. Stateless: every request stands alone and carries its own session
 # token, so there's no MCP connection state to keep between requests.

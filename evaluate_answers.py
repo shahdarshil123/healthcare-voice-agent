@@ -131,7 +131,9 @@ def check_facts(reply: str, user_message: str, given_facts: list[str] | None = N
     """Facts in the reply that don't appear in any source (empty list = nothing invented).
 
     Sources: clinic.json, the current documents, the verified lookup facts the model was given for this
-    message (e.g. free times from the booking database), and times the user said themselves ("829 AM").
+    message (e.g. free times from the booking database), and times and amounts the user said themselves
+    ("829 AM"; "Is the fee $40?", so the reply may say
+    "No, it's $25, not $40": a reply AGREEING with a wrong amount fails the case's must_include instead).
     """
     reply = normalise(reply)
     sources = SOURCE_TEXT + "\n" + normalise("\n".join(given_facts or []))
@@ -141,8 +143,9 @@ def check_facts(reply: str, user_message: str, given_facts: list[str] | None = N
     for phone in re.findall(r"\(\d{3}\) \d{3}-\d{4}", reply):
         if phone not in sources:
             unsupported.append(f"phone {phone}")
+    amounts_said = set(re.findall(r"\$\d+(?:\.\d\d)?", user_message))
     for amount in re.findall(r"\$\d+(?:\.\d\d)?", reply):
-        if not re.search(re.escape(amount) + r"(?![\d.])", sources):
+        if amount not in amounts_said and not re.search(re.escape(amount) + r"(?![\d.])", sources):
             unsupported.append(f"amount {amount}")
     for percent in re.findall(r"\b\d+%", reply):
         if percent not in sources:

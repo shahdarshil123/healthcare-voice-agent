@@ -2,6 +2,8 @@
 
 # Pytest passes fixtures in by parameter name, which Pylint misreads as unused or shadowed names.
 # pylint: disable=redefined-outer-name,unused-argument
+# The app is imported after one setting is changed (below), on purpose.
+# pylint: disable=wrong-import-position
 
 import os
 from dataclasses import dataclass, field
@@ -15,14 +17,25 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from alembic import command
 from alembic.config import Config
+
+# Tests don't write to the developer's log file (read when app.config is first imported, just below).
+os.environ["CAREVOICE_LOG_FILE"] = ""
+
 from app import assistant, conversations
 from app.api import assistant as assistant_api
+from app.config import settings
 from app.database import database_url, get_db, make_engine, make_session_factory
 from app.main import app
 from app.rate_limit import ALL_LIMITERS
 
 ROOT = Path(__file__).parent.parent
 TEST_DATABASE = "carevoice_test"
+
+
+@pytest.fixture(autouse=True)
+def pipeline_mode_by_default(monkeypatch):
+    """Every test starts in pipeline mode, whatever the developer's .env says; agent tests switch it themselves."""
+    monkeypatch.setattr(settings, "assistant_mode", "pipeline")
 
 
 @pytest.fixture(autouse=True)

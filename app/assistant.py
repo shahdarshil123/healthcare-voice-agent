@@ -10,7 +10,10 @@ import time
 
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.agent import run_agent
+from app.agent_tools import ToolContext
 from app.availability_lookup import look_up_availability
+from app.config import settings
 from app.conversations import get_history, save_turn
 from app.database import session_factory
 from app.departments import look_up_departments
@@ -47,11 +50,14 @@ def availability_facts_for(text: str, conversation_id: str, owner: int | None = 
 
 
 def answer(conversation_id: str, text: str, *, owner: int | None = None,
-           patient_facts: list[str] | None = None) -> dict:
+           patient_facts: list[str] | None = None, user=None, db=None) -> dict:
+    # pylint: disable=too-many-locals  # each step's result is kept for the diagnostics returned below
     """Answer the user's message from the hospital documents and lookups, and remember the turn.
 
     owner: the signed-in user's ID (None if not signed in): whose conversation this is.
     patient_facts: the signed-in patient's own record as sentences (app/patient_context.py), or None.
+    user: the signed-in User (or None). In agent mode, a patient's tools act for them: from the login, never the chat.
+    db: the request's database session, where a prepared change is saved.
     """
     start = time.perf_counter()
 
@@ -79,14 +85,28 @@ def answer(conversation_id: str, text: str, *, owner: int | None = None,
             text, sources, doctor_facts=doctor_facts, department_facts=department_facts,
             availability_facts=availability_facts, patient_facts=patient_facts),
     }
+    #    As an agent (settings.assistant_mode), the model may also use tools, and prepare changes for a patient.
     try:
-        result = chat(get_history(conversation_id, owner) + [question_with_documents])
+        conversation = get_history(conversation_id, owner) + [question_with_documents]
+        if settings.assistant_mode == "agent":
+            result = run_agent(conversation, ToolContext(user=user, conversation_id=conversation_id, session=db,
+                                                         facts=(patient_facts or []) + availability_facts), text)
+        else:
+            result = {**chat(conversation), "tool_calls": [], "prepared": []}
     except LLMError as error:
         logger.warning(json.dumps({"event": "llm_failed", "conversation_id": conversation_id,
                                     "reason": str(error)}))
         raise ServiceUnavailable(UNAVAILABLE_MESSAGE) from error
 
-    # 4. Remember the plain message (without the excerpts), and only after it succeeded.
+    # 4. A change the model PREPARED (agent mode): the card shows the code's summary, and the reply ends with it
+    #    too, so a spoken reply always says exactly what "yes" will do, whatever the model wrote.
+    prepared = result.pop("prepared")
+    result["pending_action"] = prepared[-1].public() if prepared else None
+    if prepared:
+        result["reply"] = (f"{result['reply'].strip()}\n\nTo confirm: {prepared[-1].summary} "
+                           "Press Confirm, or say yes.").strip()
+
+    # 5. Remember the plain message (without the excerpts), and only after it succeeded.
     save_turn(
         conversation_id,
         {"role": "user", "content": text},
@@ -104,6 +124,7 @@ def answer(conversation_id: str, text: str, *, owner: int | None = None,
     # The verified facts the model was given, for debugging ("why did it say 14:15?") and for the answer
     # evaluation's fact checker. They contain hospital data and free times only, never patient data.
     result["facts"] = doctor_facts + department_facts + availability_facts
+    result.pop("message", None)  # the model's raw turn; its text is result["reply"]
     result["timings"] = {
         "search_seconds": search_seconds,
         "lookup_seconds": lookup_seconds,
@@ -117,6 +138,7 @@ def answer(conversation_id: str, text: str, *, owner: int | None = None,
         "prompt_version": result["prompt_version"],
         "chunk_ids": [source.chunk_id for source in sources],
         "lookups": result["lookups"],
+        "tools": [call["tool"] for call in result["tool_calls"]],
         "input_tokens": result["input_tokens"],
         "output_tokens": result["output_tokens"],
         **result["timings"],

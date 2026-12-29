@@ -10,3 +10,6 @@ data/chroma/
 
 # Local settings and secrets (copy .env.example to .env)
 .env
+
+# Log files (they record what users asked and did)
+logs/
