@@ -24,6 +24,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.clinic import CLINIC
+from app.audit import RequestInfo, record
+from app.errors import AppError
 from app.models import (Appointment, AppointmentType, Department, Doctor, DoctorShift, Patient, User,
                         appointment_number)
 
@@ -34,56 +36,70 @@ ADULT_AGE = 18
 
 
 # ---------- Errors: each has a stable code, so an API can turn it into the right response ----------
+# They are AppErrors (app/errors.py), so the web API answers each with its HTTP status in the standard error format,
+# and the MCP tools report the same code and message.
 
-class AppointmentError(Exception):
+class AppointmentError(AppError):
     code = "appointment_error"
 
 
 class AuthenticationFailed(AppointmentError):
+    status_code = 401
     code = "authentication_failed"
 
 
 class NotAuthorized(AppointmentError):
+    status_code = 403
     code = "not_authorized"
 
 
 class DoctorNotFound(AppointmentError):
+    status_code = 404
     code = "doctor_not_found"
 
 
 class AppointmentNotFound(AppointmentError):
+    status_code = 404
     code = "appointment_not_found"
 
 
 class InvalidAppointmentType(AppointmentError):
+    status_code = 422
     code = "invalid_appointment_type"
 
 
 class InvalidTime(AppointmentError):
+    status_code = 422
     code = "invalid_time"
 
 
 class OutsideSchedule(AppointmentError):
+    status_code = 422
     code = "outside_schedule"
 
 
 class SlotUnavailable(AppointmentError):
+    status_code = 409
     code = "slot_unavailable"
 
 
 class NotAcceptingNewPatients(AppointmentError):
+    status_code = 409
     code = "not_accepting_new_patients"
 
 
 class TelehealthNotAvailable(AppointmentError):
+    status_code = 422
     code = "telehealth_not_available"
 
 
 class BookingLimitReached(AppointmentError):
+    status_code = 409
     code = "booking_limit_reached"
 
 
 class InvalidTransition(AppointmentError):
+    status_code = 409
     code = "invalid_transition"
 
 
@@ -222,8 +238,12 @@ def find_doctor_and_type(session: Session, doctor_id: str,
 
 
 def check_booking_rules(session: Session, *, patient_id: str, doctor: Doctor, department: Department,
-                        kind: AppointmentType, starts_at: datetime, mode: str, now: datetime) -> None:
-    """The rules the database can't check by itself. Raises an AppointmentError for the first one broken."""
+                        kind: AppointmentType, starts_at: datetime, mode: str, now: datetime,
+                        ignore_appointment_id: str | None = None) -> None:
+    """The rules the database can't check by itself. Raises an AppointmentError for the first one broken.
+
+    ignore_appointment_id: an appointment being rescheduled, which won't count towards the booking limit.
+    """
     if starts_at <= now:
         raise InvalidTime("Appointments can't be booked in the past.")
     if starts_at > now + timedelta(days=POLICIES["booking_window_days"]):
@@ -241,7 +261,8 @@ def check_booking_rules(session: Session, *, patient_id: str, doctor: Doctor, de
     # SQLAlchemy builds func.count at runtime, which Pylint can't see.
     # pylint: disable-next=not-callable
     upcoming = session.scalar(select(func.count()).select_from(Appointment).where(
-        Appointment.patient_id == patient_id, Appointment.status == "booked", Appointment.starts_at > now))
+        Appointment.patient_id == patient_id, Appointment.status == "booked", Appointment.starts_at > now,
+        Appointment.id != (ignore_appointment_id or "")))
     if upcoming >= limit:
         raise BookingLimitReached(f"A patient can have at most {limit} upcoming appointments.")
 
@@ -283,7 +304,7 @@ class Availability:
 
 
 def get_doctor_availability(session: Session, *, doctor_id: str, appointment_type: str, day: date,
-                            now: datetime) -> Availability:
+                            now: datetime, ignore_appointment_id: str | None = None) -> Availability:
     """Free start times for an appointment with a doctor on one day (hospital local date).
 
     A slot is free if the whole appointment fits inside one of the doctor's shifts, starts on the
@@ -291,11 +312,13 @@ def get_doctor_availability(session: Session, *, doctor_id: str, appointment_typ
     These are exactly the times create_appointment() would accept for this doctor.
 
     Needs no Actor: it reveals only free times, never who is booked when. Read-only.
+    ignore_appointment_id: treat this appointment's time as free (when moving it, its own time is available).
     """
     doctor, _, kind = find_doctor_and_type(session, doctor_id, appointment_type)
     day_start = datetime.combine(day, datetime.min.time(), HOSPITAL_TIME_ZONE)
     booked = session.execute(select(Appointment.starts_at, Appointment.ends_at).where(
         Appointment.doctor_id == doctor.id, Appointment.status == "booked",
+        Appointment.id != (ignore_appointment_id or ""),
         Appointment.starts_at < day_start + timedelta(days=1), Appointment.ends_at > day_start)).all()
     shifts = session.scalars(select(DoctorShift).where(DoctorShift.doctor_id == doctor.id,
                                                        DoctorShift.weekday == day.weekday())
@@ -351,15 +374,42 @@ def get_appointment(session: Session, actor: Actor, appointment_id: str, now: da
     return appointment
 
 
+def dependents_of(session: Session, actor: Actor, now: datetime) -> list[Patient]:
+    """The children under 18 the actor is the guardian of: the only other patients they may act for."""
+    today = now.astimezone(HOSPITAL_TIME_ZONE).date()
+    children = session.scalars(select(Patient).where(Patient.guardian_id == actor.patient_id)
+                               .order_by(Patient.date_of_birth)).all()
+    return [child for child in children if age_on(child.date_of_birth, today) < ADULT_AGE]
+
+
+def visible_patient_ids(session: Session, actor: Actor, now: datetime) -> list[str]:
+    return [actor.patient_id] + [child.id for child in dependents_of(session, actor, now)]
+
+
 def list_upcoming_appointments(session: Session, actor: Actor, now: datetime) -> list[Appointment]:
     """The actor's booked, future appointments, plus those of any child under 18 they are the guardian of."""
-    children = session.scalars(select(Patient).where(Patient.guardian_id == actor.patient_id)).all()
-    today = now.astimezone(HOSPITAL_TIME_ZONE).date()
-    patient_ids = [actor.patient_id] + [child.id for child in children
-                                        if age_on(child.date_of_birth, today) < ADULT_AGE]
     return list(session.scalars(select(Appointment).where(
-        Appointment.patient_id.in_(patient_ids), Appointment.status == "booked", Appointment.starts_at > now)
-        .order_by(Appointment.starts_at)))
+        Appointment.patient_id.in_(visible_patient_ids(session, actor, now)), Appointment.status == "booked",
+        Appointment.starts_at > now).order_by(Appointment.starts_at)))
+
+
+def list_appointments(session: Session, actor: Actor, now: datetime, *, when: str = "upcoming",
+                      status: str | None = None, limit: int = 20, offset: int = 0) -> tuple[list[Appointment], int]:
+    """One page of the actor's (and their children's) appointments, and how many there are in total.
+
+    when: "upcoming" (soonest first), "past" (most recent first), or "all" (most recent first).
+    """
+    query = select(Appointment).where(Appointment.patient_id.in_(visible_patient_ids(session, actor, now)))
+    if when == "upcoming":
+        query = query.where(Appointment.starts_at > now).order_by(Appointment.starts_at)
+    elif when == "past":
+        query = query.where(Appointment.starts_at <= now).order_by(Appointment.starts_at.desc())
+    else:
+        query = query.order_by(Appointment.starts_at.desc())
+    if status:
+        query = query.where(Appointment.status == status)
+    total = session.scalar(select(func.count()).select_from(query.subquery()))  # pylint: disable=not-callable
+    return list(session.scalars(query.limit(limit).offset(offset))), total
 
 
 @dataclass(frozen=True)
@@ -368,15 +418,46 @@ class Cancellation:
     fee_usd: int  # late cancellation fee, 0 if cancelled with enough notice
 
 
-def cancel_appointment(session: Session, actor: Actor, appointment_id: str, now: datetime) -> Cancellation:
-    """Cancel a booked, future appointment. Less than the notice period before it means a late fee."""
+@dataclass(frozen=True)
+class CancellationTerms:
+    """What cancelling (or rescheduling) this appointment right now would cost. Shown BEFORE the user decides."""
+
+    appointment: Appointment
+    late: bool
+    fee_usd: int
+    notice_hours: int
+
+
+def cancellation_terms(session: Session, actor: Actor, appointment_id: str, now: datetime) -> CancellationTerms:
+    """Check the appointment can be cancelled now, and what it would cost. Changes nothing.
+
+    The same terms apply to rescheduling: the clinic's policy counts a late reschedule as a late cancellation.
+    """
     appointment = get_appointment(session, actor, appointment_id, now)
     if appointment.status != "booked":
-        raise InvalidTransition(f"Appointment {appointment_id} is {appointment.status}, so it can't be cancelled.")
+        raise InvalidTransition(f"Appointment {appointment_id} is {appointment.status}, so it can't be changed.")
     if appointment.starts_at <= now:
-        raise InvalidTransition("An appointment that has already started can't be cancelled.")
-    late = appointment.starts_at - now < timedelta(hours=POLICIES["cancellation_notice_hours"])
+        raise InvalidTransition("An appointment that has already started can't be cancelled or moved.")
+    notice_hours = POLICIES["cancellation_notice_hours"]
+    late = appointment.starts_at - now < timedelta(hours=notice_hours)
+    return CancellationTerms(appointment, late, POLICIES["late_cancellation_fee_usd"] if late else 0, notice_hours)
+
+
+def mark_cancelled(appointment: Appointment, now: datetime, fee_usd: int) -> None:
     appointment.status = "cancelled"
     appointment.cancelled_at = now
+    appointment.cancellation_fee_usd = fee_usd
+
+
+def cancel_appointment(session: Session, actor: Actor, appointment_id: str, now: datetime, *,
+                       info: RequestInfo | None = None) -> Cancellation:
+    """Cancel a booked, future appointment. Less than the notice period before it means a late fee.
+
+    Written to the audit log in the same transaction, whichever channel (website or AI tools) asked.
+    """
+    terms = cancellation_terms(session, actor, appointment_id, now)
+    mark_cancelled(terms.appointment, now, terms.fee_usd)
+    record(session, "appointment.cancel", actor_user_id=actor.user_id, target_type="appointment",
+           target_id=appointment_id, info=info, patient_id=terms.appointment.patient_id, late_fee_usd=terms.fee_usd)
     session.flush()
-    return Cancellation(appointment, POLICIES["late_cancellation_fee_usd"] if late else 0)
+    return Cancellation(terms.appointment, terms.fee_usd)

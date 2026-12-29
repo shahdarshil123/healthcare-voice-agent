@@ -17,7 +17,6 @@ Served by app/main.py at http://127.0.0.1:8010/mcp/
 import functools
 import json
 import logging
-import re
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
 
@@ -27,7 +26,6 @@ from pydantic import Field
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.appointments import (
-    HOSPITAL_TIME_ZONE,
     Actor,
     AppointmentError,
     actor_for_user,
@@ -38,14 +36,15 @@ from app.appointments import (
 # Renamed here because the tools below use these names.
 from app.appointments import cancel_appointment as cancel_booking
 from app.appointments import get_doctor_availability as availability_on_day
+from app.auth import user_from_access_token
 from app.availability_lookup import APPOINTMENTS_PHONE, current_time
 from app.clinic import CLINIC
+from app.clinic_info import (describe_appointment, describe_department, describe_doctor, describe_proposal,
+                             describe_time, in_hospital_time)
+from app.clinic_info import search_doctors as find_doctors
 from app.database import session_factory
-from app.doctors import DEPARTMENT_NAMES, get_doctor, resolve_name
-from app.models import Appointment
+from app.doctors import get_doctor
 from app.proposals import confirm_booking, propose_booking
-from app.audit import record
-from app.auth import user_from_access_token
 from app.security import InvalidSession
 
 logger = logging.getLogger("carevoice.tools")
@@ -107,58 +106,13 @@ def signed_in_actor(ctx: Context) -> Actor:
         return actor_for_user(user_from_access_token(session, token.strip()))
 
 
-def in_hospital_time(moment: datetime) -> datetime:
-    """A time without a time zone ("2026-10-27T09:00") is read as hospital local time."""
-    return moment.replace(tzinfo=HOSPITAL_TIME_ZONE) if moment.tzinfo is None else moment
-
-
-def describe_time(moment: datetime) -> dict[str, str]:
-    local = moment.astimezone(HOSPITAL_TIME_ZONE)
-    return {"starts_at": local.isoformat(timespec="minutes"), "when": f"{local:%A %d %B %Y, %H:%M}"}
-
-
-def describe_appointment(appointment: Appointment) -> dict[str, Any]:
-    return {
-        "appointment_id": appointment.id,
-        "patient_id": appointment.patient_id,
-        "doctor_id": appointment.doctor_id,
-        "doctor_name": get_doctor(appointment.doctor_id)["name"],
-        "department": DEPARTMENT_NAMES[appointment.department_id],
-        "appointment_type": appointment.appointment_type,
-        "duration_minutes": appointment.duration_minutes,
-        **describe_time(appointment.starts_at),
-        "mode": appointment.mode,
-        "status": appointment.status,
-    }
-
-
-def describe_doctor(doctor: dict) -> dict[str, Any]:
-    return {
-        "doctor_id": doctor["id"],
-        "name": doctor["name"],
-        "department_id": doctor["department_id"],
-        "department": DEPARTMENT_NAMES[doctor["department_id"]],
-        "languages": doctor["languages"],
-        "accepting_new_patients": doctor["accepting_new_patients"],
-        "weekly_schedule": [f"{shift['day'].title()} {shift['start']}-{shift['end']}"
-                            for shift in doctor["weekly_schedule"]],
-    }
-
-
 # ---------- Read-only tools: no sign-in needed (hospital information and free times only) ----------
 
 @server.tool(annotations=READ_ONLY)
 @answers_with_status
 def list_departments() -> dict[str, Any]:
     """The hospital's departments: location, phone, telehealth, and the appointment types each offers."""
-    return {"departments": [{
-        "department_id": department["id"],
-        "name": department["name"],
-        "location": department["location"],
-        "phone": department["phone"],
-        "telehealth_available": department["telehealth_available"],
-        "appointment_types": department["appointment_types"],
-    } for department in CLINIC["departments"]]}
+    return {"departments": [describe_department(department) for department in CLINIC["departments"]]}
 
 
 @server.tool(annotations=READ_ONLY)
@@ -173,15 +127,7 @@ def search_doctors(
     name_match tells you how sure a name match is: "resolved" (one doctor), "ambiguous" (several share that
     name: ask which), "possible" (similar spelling or sound: confirm with the user), or "not_found".
     """
-    doctors, name_match = CLINIC["doctors"], None
-    if name:
-        match = resolve_name(re.sub(r"^\s*(dr|doctor)\.?\s+", "", name, flags=re.IGNORECASE))
-        doctors, name_match = match.candidates, match.status
-    if department_id:
-        doctors = [doctor for doctor in doctors if doctor["department_id"] == department_id]
-    if language:
-        doctors = [doctor for doctor in doctors
-                   if language.casefold() in (spoken.casefold() for spoken in doctor["languages"])]
+    doctors, name_match = find_doctors(name, department_id, language)
     return {"name_match": name_match, "doctors": [describe_doctor(doctor) for doctor in doctors]}
 
 
@@ -247,22 +193,11 @@ def propose_appointment(  # pylint: disable=too-many-positional-arguments  # age
     """
     now = current_time()
     actor = signed_in_actor(ctx)
-    with database() as session:
+    with database() as session, session.begin():  # saves the proposal
         proposal = propose_booking(session, actor, patient_id=patient_id or actor.patient_id, doctor_id=doctor_id,
                                    appointment_type=appointment_type, starts_at=in_hospital_time(starts_at),
                                    mode=mode, now=now)
-    when = describe_time(proposal.starts_at)
-    return {
-        "booked": False,
-        "proposal_id": proposal.proposal_id,
-        "expires_at": describe_time(proposal.expires_at)["starts_at"],
-        "summary": (f"{proposal.appointment_type.replace('_', ' ')} ({proposal.duration_minutes} minutes, "
-                    f"{proposal.mode.replace('_', ' ')}) with {proposal.doctor_name}, {proposal.department_name}, "
-                    f"on {when['when']}, for patient {proposal.patient_id}."),
-        "patient_id": proposal.patient_id,
-        "doctor_id": proposal.doctor_id,
-        **when,
-    }
+    return {"booked": False, **describe_proposal(proposal)}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True,
@@ -279,10 +214,8 @@ def create_appointment(
     now = current_time()
     actor = signed_in_actor(ctx)
     with database() as session, session.begin():  # one transaction: committed only if everything succeeded
-        appointment = confirm_booking(session, actor, proposal_id, now)
-        record(session, "appointment.create", actor_user_id=actor.user_id, target_type="appointment",
-               target_id=appointment.id, via="mcp", patient_id=appointment.patient_id)
-        return {"booked": True, "appointment": describe_appointment(appointment)}
+        result = confirm_booking(session, actor, proposal_id, now)  # also writes the audit log
+        return {"booked": True, "appointment": describe_appointment(result.appointment)}
 
 
 @server.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, idempotent_hint=False,
@@ -296,8 +229,6 @@ def cancel_appointment(appointment_id: AppointmentId, ctx: Context) -> dict[str,
     now = current_time()
     actor = signed_in_actor(ctx)
     with database() as session, session.begin():
-        cancellation = cancel_booking(session, actor, appointment_id, now)
-        record(session, "appointment.cancel", actor_user_id=actor.user_id, target_type="appointment",
-               target_id=appointment_id, via="mcp", late_fee_usd=cancellation.fee_usd)
+        cancellation = cancel_booking(session, actor, appointment_id, now)  # also writes the audit log
         return {"cancelled": True, "late_cancellation_fee_usd": cancellation.fee_usd,
                 "appointment": describe_appointment(cancellation.appointment)}

@@ -155,8 +155,14 @@ class Appointment(Base):
     idempotency_key: Mapped[str | None] = mapped_column(String(100), unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # The late-cancellation fee charged when it was cancelled (0 with enough notice). Set only when cancelled.
+    cancellation_fee_usd: Mapped[int | None] = mapped_column(SmallInteger)
+    # When this appointment replaced another one (a reschedule): the old one, now cancelled.
+    rescheduled_from_id: Mapped[str | None] = mapped_column(ForeignKey("appointments.id"), unique=True)
 
     __table_args__ = (
+        CheckConstraint("cancellation_fee_usd >= 0", name="fee_is_not_negative"),
+        CheckConstraint("cancellation_fee_usd IS NULL OR status = 'cancelled'", name="fee_only_when_cancelled"),
         # The doctor must exist AND work in this department.
         ForeignKeyConstraint(["doctor_id", "department_id"], ["doctors.id", "doctors.department_id"],
                              name="fk_doctor_in_department"),
@@ -179,6 +185,30 @@ class Appointment(Base):
         Index("ix_appointments_patient_status", "patient_id", "status"),
         Index("ix_appointments_doctor_start", "doctor_id", "starts_at"),
     )
+
+
+class BookingProposal(Base):
+    """Step 1 of a booking: an appointment that passed every check but is NOT booked yet (see app/proposals.py).
+
+    Kept in the database (not in memory) so a proposal survives a server restart between "here's the summary"
+    and "yes, book it". Expired proposals are deleted when new ones are made.
+    """
+
+    __tablename__ = "booking_proposals"
+    id: Mapped[str] = mapped_column(String(40), primary_key=True)  # random and unguessable: "prop-..."
+    proposed_by_patient_id: Mapped[str] = mapped_column(ForeignKey("patients.id"))  # only they can confirm it
+    patient_id: Mapped[str] = mapped_column(ForeignKey("patients.id"))
+    doctor_id: Mapped[str] = mapped_column(ForeignKey("doctors.id"))
+    appointment_type: Mapped[str] = mapped_column(String(50))
+    duration_minutes: Mapped[int] = mapped_column(SmallInteger)
+    starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    mode: Mapped[str] = mapped_column(String(20))
+    # Set for a reschedule: the booked appointment this one will replace.
+    replaces_appointment_id: Mapped[str | None] = mapped_column(ForeignKey("appointments.id"))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    __table_args__ = (CheckConstraint(f"mode IN {APPOINTMENT_MODES}", name="valid_proposal_mode"),)
 
 
 # ---------- Accounts and security ----------

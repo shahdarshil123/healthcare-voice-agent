@@ -36,7 +36,6 @@ def tool_db(db_engine, monkeypatch):
     # The tools commit their writes; here a "commit" only ends a savepoint, so the rollback below undoes it all.
     factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
     monkeypatch.setattr(mcp_server, "database", factory)
-    monkeypatch.setattr(proposals, "_proposals", {})
     monkeypatch.setenv("CAREVOICE_NOW", NOW.replace(tzinfo=None).isoformat())
     yield factory
     transaction.rollback()

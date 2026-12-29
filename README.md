@@ -24,6 +24,7 @@ models, and all hospital data is **fictional** (Brightwater Community Hospital, 
 | **MCP tools for AI agents** | 8 tools (search doctors, availability, propose / confirm / cancel appointment, …) served over the Model Context Protocol at `/mcp/`. |
 | **Safe booking** | The patient's identity comes from their **login**, never from the AI. Booking takes **two steps** (propose, then confirm), so the AI can't book without the user saying yes. |
 | **Accounts and roles** | Patient, staff and admin accounts. Argon2 password hashing, short-lived JWT access tokens, rotating refresh tokens in an HttpOnly cookie, account lockout, rate limiting, and role checks (RBAC) on every protected endpoint. |
+| **Patient portal API** | Profile (contact details and insurance), children under 18, upcoming and past appointments with paging, two-step booking, one-step atomic rescheduling, and a fee preview before cancelling. Booking proposals are stored in PostgreSQL, so they survive restarts. |
 | **Audit log** | Logins, failed attempts, lockouts, password changes, bookings and cancellations are recorded. PostgreSQL itself makes the log append-only. |
 | **Evaluations** | Automated tests for entity detection and answer quality (safety, grounding, refusals, booking, availability). |
 
@@ -157,9 +158,14 @@ app/
     system.py             /, /health, /ready
     assistant.py          /api/chat, /api/voice-chat, /api/transcribe
     auth.py               /api/auth/* (register, login, refresh, logout, me, change-password)
+    clinic.py             /api/departments, /api/doctors, availability (public)
+    patient.py            /api/me/* (patient accounts only)
+    schemas.py            Shared response shapes (Page, AppointmentOut, ...)
     admin.py              /api/admin/* (admin only)
     deps.py               RBAC: CurrentUser, PatientUser, StaffUser, AdminUser
   assistant.py            The answer pipeline: search + lookups + LLM
+  clinic_info.py          How appointments, doctors and proposals are described (shared by API and MCP)
+  patients.py             A patient's own profile: what they may change
   security.py             Password hashing (Argon2), access tokens (JWT), refresh tokens
   auth.py                 Register, login + lockout, refresh rotation, logout, change password
   audit.py                The audit log (append-only)
@@ -242,6 +248,18 @@ Open http://127.0.0.1:8010 for the chat page, or http://127.0.0.1:8010/docs for 
 | POST | `/api/auth/logout` | Revoke this login |
 | GET | `/api/auth/me` | The logged-in user |
 | POST | `/api/auth/change-password` | Change password; logs out every other device |
+| GET | `/api/departments` | Departments and their appointment types (public) |
+| GET | `/api/doctors` | Search doctors by name (misspellings OK), department, language (public) |
+| GET | `/api/doctors/{id}/availability` | Free times on a day, or the next free times (public) |
+| GET / PATCH | `/api/me/profile` | **Patient.** Your record; change contact details and insurance |
+| GET | `/api/me/dependents` | **Patient.** Your children under 18 |
+| GET | `/api/me/appointments` | **Patient.** Upcoming / past / all, with status filter and paging |
+| GET | `/api/me/appointments/{id}` | **Patient.** One appointment |
+| POST | `/api/me/booking-proposals` | **Patient.** Step 1 of booking: a summary, nothing booked |
+| POST | `/api/me/appointments/{id}/reschedule-proposals` | **Patient.** Step 1 of moving an appointment (shows any late fee) |
+| POST | `/api/me/booking-proposals/{id}/confirm` | **Patient.** Step 2: book (or move) exactly what was proposed |
+| GET | `/api/me/appointments/{id}/cancellation` | **Patient.** What cancelling now would cost |
+| POST | `/api/me/appointments/{id}/cancel` | **Patient.** Cancel (the fee is recorded) |
 | GET | `/api/admin/audit-log` | **Admin only.** The audit log, filterable and paginated |
 | — | `/mcp/` | MCP server (streamable HTTP) |
 
@@ -303,7 +321,8 @@ Reports are saved in `data/evaluation/reports/`.
 - [x] Phase 5: MCP tools, signed sessions, two-step booking
 - [x] Backend foundation A: config, global error handling, request IDs, routers, `/ready`
 - [x] Backend foundation B: accounts, login, RBAC, lockout, rate limiting, audit log
-- [ ] Backend foundation C–F: patient API, admin/staff API, React frontend, Docker + CI
+- [x] Backend foundation C: patient API (profile, appointments, booking, rescheduling, cancelling)
+- [ ] Backend foundation D–F: admin/staff API, React frontend, Docker + CI
 - [ ] Phase 6: Agent orchestrator (LangGraph): route questions to RAG and bookings to a tool-using booking agent; structured booking state; ask about ambiguous dates
 - [ ] Phase 7: Redis session memory (conversations and proposals survive restarts)
 - [ ] Phase 8: Text-to-speech and real-time voice over WebSockets

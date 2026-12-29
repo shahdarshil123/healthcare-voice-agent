@@ -4,13 +4,14 @@ Part B: the audit log. Part D adds user management, the dashboard numbers, and t
 """
 
 from datetime import datetime
-from typing import Annotated, Any, Generic, Literal, TypeVar
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from app.api.deps import AdminUser, Database
+from app.api.schemas import Page
 from app.models import AuditEvent
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
@@ -27,18 +28,6 @@ class AuditEventOut(BaseModel):
     ip_address: str | None
     request_id: str | None
     details: dict[str, Any]
-
-
-T = TypeVar("T")
-
-
-class Page(BaseModel, Generic[T]):
-    """One page of a long list. The frontend shows items, and uses total to draw the page buttons."""
-
-    items: list[T]
-    total: int
-    limit: int
-    offset: int
 
 
 @router.get("/audit-log")
