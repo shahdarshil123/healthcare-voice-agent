@@ -10,11 +10,12 @@ import chromadb
 import httpx
 from chromadb.errors import ChromaError
 
+from app.config import settings
 from app.documents import Chunk
 
 logger = logging.getLogger("carevoice.retrieval")
 
-OLLAMA_EMBED_URL = "http://127.0.0.1:11434/api/embed"
+OLLAMA_EMBED_URL = f"{settings.ollama_url}/api/embed"
 EMBEDDING_MODEL = "all-minilm"
 
 # ChromaDB saves everything in this folder, so the knowledge base survives restarts.

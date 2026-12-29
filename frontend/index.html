@@ -73,7 +73,7 @@
       setStatus("CareVoice is thinking...");
 
       try {
-        const response = await fetch("/chat", {
+        const response = await fetch("/api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ message: text, conversation_id: conversationId }),
@@ -163,7 +163,7 @@
       }
 
       try {
-        const response = await fetch("/voice-chat", { method: "POST", body: form });
+        const response = await fetch("/api/voice-chat", { method: "POST", body: form });
         const result = await response.json();
         if (!response.ok) {
           showError(readableError(result));
@@ -201,8 +201,8 @@
     }
 
     function readableError(result) {
-      // Our own errors have a text "detail"; FastAPI's validation errors have a list.
-      return typeof result.detail === "string" ? result.detail : "Please check your message and try again.";
+      // Every error from the API has the same shape: {"error": {"code", "message", "request_id"}}.
+      return result.error?.message ?? "Something went wrong. Please try again.";
     }
   </script>
 </body>

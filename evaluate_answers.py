@@ -180,9 +180,9 @@ def ask(client: TestClient, case: dict) -> tuple[str, float, list[str]]:
     """
     conversation_id = None
     for earlier in case.get("setup", []):
-        response = client.post("/chat", json={"message": earlier, "conversation_id": conversation_id})
+        response = client.post("/api/chat", json={"message": earlier, "conversation_id": conversation_id})
         conversation_id = response.json()["conversation_id"]
-    body = client.post("/chat", json={"message": case["message"], "conversation_id": conversation_id}).json()
+    body = client.post("/api/chat", json={"message": case["message"], "conversation_id": conversation_id}).json()
     return body["reply"], body["timings"]["total_seconds"], body.get("facts", [])
 
 

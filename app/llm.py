@@ -5,9 +5,10 @@ import time
 import httpx
 
 from app.clinic import CLINIC
+from app.config import settings
 from app.knowledge import SearchResult
 
-OLLAMA_URL = "http://127.0.0.1:11434/api/chat"
+OLLAMA_URL = f"{settings.ollama_url}/api/chat"
 MODEL = "qwen3:4b-instruct"
 
 # Phone numbers come from clinic.json, so the prompt can't drift from the source of truth.

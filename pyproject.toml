@@ -17,6 +17,7 @@ dependencies = [
     "psycopg[binary]>=3.3.6",
     "tzdata>=2026.5",
     "mcp>=2.3",
+    "pydantic-settings>=2.6",
 ]
 
 [dependency-groups]

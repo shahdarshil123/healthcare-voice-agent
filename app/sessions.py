@@ -12,15 +12,16 @@ import binascii
 import hashlib
 import hmac
 import json
-import os
 import secrets
 from datetime import datetime, timedelta
+
+from app.config import settings
 
 SESSION_MINUTES = 15
 
 # Set CAREVOICE_SESSION_SECRET to keep tokens valid across server restarts; otherwise each run makes a new random
 # key, and every earlier token stops working (fine for local development).
-SECRET = os.environ.get("CAREVOICE_SESSION_SECRET", "").encode() or secrets.token_bytes(32)
+SECRET = settings.session_secret.encode() or secrets.token_bytes(32)
 
 
 class InvalidSession(Exception):

@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 
 from alembic import command
 from alembic.config import Config
-from app import conversations, main
+from app import assistant, conversations
+from app.api import assistant as assistant_api
 from app.database import database_url, make_engine, make_session_factory
 
 ROOT = Path(__file__).parent.parent
@@ -30,13 +31,13 @@ def empty_memory(monkeypatch):
 @pytest.fixture
 def no_documents(monkeypatch):
     """Replace the real knowledge base search (which needs Ollama) with one that finds nothing."""
-    monkeypatch.setattr(main, "search", lambda question: [])
+    monkeypatch.setattr(assistant, "search", lambda question: [])
 
 
 @pytest.fixture
 def no_availability(monkeypatch):
     """Replace the availability lookup (which reads the booking database) with one that finds nothing."""
-    monkeypatch.setattr(main, "availability_facts_for", lambda text, conversation_id: [])
+    monkeypatch.setattr(assistant, "availability_facts_for", lambda text, conversation_id: [])
 
 
 @dataclass
@@ -62,8 +63,8 @@ class FakeLLM:
 def fake_llm(monkeypatch):
     """Replace the real model with a fake one. Use .received to see what was sent, .reply for its answer."""
     fake = FakeLLM()
-    # Replace "chat" inside app.main, because that's where the endpoints look it up.
-    monkeypatch.setattr(main, "chat", fake)
+    # Replace "chat" inside app.assistant, because that's where answer() looks it up.
+    monkeypatch.setattr(assistant, "chat", fake)
     return fake
 
 
@@ -113,4 +114,4 @@ def fake_speech(monkeypatch):
     def fake_transcribe(audio):
         return {"text": "What are the visiting hours?", "audio_seconds": 2.0, "processing_seconds": 0.1}
 
-    monkeypatch.setattr(main, "transcribe", fake_transcribe)
+    monkeypatch.setattr(assistant_api, "transcribe", fake_transcribe)

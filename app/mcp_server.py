@@ -40,7 +40,7 @@ from app.appointments import cancel_appointment as cancel_booking
 from app.appointments import get_doctor_availability as availability_on_day
 from app.availability_lookup import APPOINTMENTS_PHONE, current_time
 from app.clinic import CLINIC
-from app.database import make_engine, make_session_factory
+from app.database import session_factory
 from app.doctors import DEPARTMENT_NAMES, get_doctor, resolve_name
 from app.models import Appointment
 from app.proposals import confirm_booking, propose_booking
@@ -49,7 +49,7 @@ from app.sessions import InvalidSession
 logger = logging.getLogger("carevoice.tools")
 
 # Opened only when a tool needs it. Tests replace this with a session factory for the test database.
-database = make_session_factory(make_engine())
+database = session_factory
 
 server = MCPServer(
     "carevoice",

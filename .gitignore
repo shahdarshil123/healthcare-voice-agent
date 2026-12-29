@@ -7,3 +7,6 @@ __pycache__/
 
 # The knowledge base database. It's rebuilt from data/documents/ by running ingest.py.
 data/chroma/
+
+# Local settings and secrets (copy .env.example to .env)
+.env

@@ -21,6 +21,7 @@ from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import sessionmaker
 
 from app import main, mcp_server, proposals
+from app.api import dev
 from app.appointments import start_session
 from app.models import Appointment, Patient
 from app.sessions import issue_token
@@ -38,7 +39,7 @@ def tool_db(db_engine, monkeypatch):
     # The tools commit their writes; here a "commit" only ends a savepoint, so the rollback below undoes it all.
     factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
     monkeypatch.setattr(mcp_server, "database", factory)
-    monkeypatch.setattr(main, "booking_database", factory)
+    monkeypatch.setattr(dev, "session_factory", factory)  # /api/dev/sign-in
     monkeypatch.setattr(proposals, "_proposals", {})
     monkeypatch.setenv("CAREVOICE_NOW", NOW.replace(tzinfo=None).isoformat())
     yield factory
@@ -308,8 +309,8 @@ def test_a_database_outage_is_reported_not_crashed(tool_db, monkeypatch):
 
 def test_sign_in_needs_the_right_date_of_birth(tool_db):
     client = TestClient(main.app)
-    wrong = client.post("/dev/sign-in", json={"patient_id": "P-1001", "date_of_birth": "1968-04-12"})
-    right = client.post("/dev/sign-in", json={"patient_id": "P-1001", "date_of_birth": "1968-04-11"})
+    wrong = client.post("/api/dev/sign-in", json={"patient_id": "P-1001", "date_of_birth": "1968-04-12"})
+    right = client.post("/api/dev/sign-in", json={"patient_id": "P-1001", "date_of_birth": "1968-04-11"})
     assert wrong.status_code == 401
     assert right.status_code == 200 and right.json()["expires_in_minutes"] == 15
     assert call("list_my_appointments", token=right.json()["token"])["status"] == "ok"

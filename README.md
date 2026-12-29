@@ -37,10 +37,10 @@ flowchart LR
     end
 
     subgraph Server["FastAPI server (app/main.py, port 8010)"]
-        API["REST endpoints<br/>/chat · /voice-chat · /transcribe<br/>/dev/sign-in · /health"]
+        API["REST API /api/*<br/>app/api/ routers<br/>errors · request IDs · CORS"]
         MCP["MCP server /mcp/<br/>app/mcp_server.py"]
         STT["Speech-to-text<br/>app/speech.py"]
-        Pipe["Answer pipeline<br/>main.answer()"]
+        Pipe["Answer pipeline<br/>app/assistant.py"]
         Look["Fact lookups<br/>doctors.py · departments.py<br/>availability_lookup.py"]
         KB["Knowledge search<br/>app/knowledge.py"]
         LLM["LLM client<br/>app/llm.py"]
@@ -82,12 +82,12 @@ flowchart LR
 ```mermaid
 sequenceDiagram
     participant U as User
-    participant S as FastAPI /chat
+    participant S as FastAPI /api/chat
     participant K as Knowledge search
     participant L as Lookups
     participant M as Qwen3 (Ollama)
 
-    U->>S: "Is Dr. Patel free on Monday morning?"
+    U->>S: POST /api/chat "Is Dr. Patel free on Monday morning?"
     S->>K: search(message)
     K-->>S: top matching document sections
     S->>L: doctors, departments, availability
@@ -106,7 +106,7 @@ sequenceDiagram
     participant T as MCP tools
     participant DB as PostgreSQL
 
-    U->>T: /dev/sign-in (patient ID + date of birth)
+    U->>T: /api/dev/sign-in (patient ID + date of birth)
     T-->>U: signed session token (15 min)
     A->>T: propose_appointment(doctor, time) + token
     T->>DB: check rules and that the slot is free
@@ -145,7 +145,15 @@ Key safety rules:
 
 ```
 app/
-  main.py                 FastAPI app: endpoints + the answer pipeline; mounts MCP at /mcp/
+  main.py                 Assembles the app: middleware, error handlers, routers, MCP at /mcp/
+  config.py               All settings (CAREVOICE_* environment variables or .env)
+  errors.py               One error format for every endpoint (global error handling)
+  middleware.py           Request IDs and one log line per request
+  api/                    The endpoints, one router per area
+    system.py             /, /health, /ready
+    assistant.py          /api/chat, /api/voice-chat, /api/transcribe
+    dev.py                /api/dev/sign-in (development only)
+  assistant.py            The answer pipeline: search + lookups + LLM
   speech.py               Speech-to-text with Whisper
   llm.py                  System prompt and calls to Qwen3 through Ollama
   knowledge.py            ChromaDB search over hospital documents
@@ -196,7 +204,10 @@ uv run python seed.py
 # 4. Load the hospital documents into the knowledge base
 uv run python ingest.py
 
-# 5. Start the server
+# 5. (Optional) Change settings: copy .env.example to .env and edit it
+cp .env.example .env
+
+# 6. Start the server
 uv run fastapi dev app/main.py --port 8010
 ```
 
@@ -207,12 +218,19 @@ Open http://127.0.0.1:8010 for the chat page, or http://127.0.0.1:8010/docs for 
 | Method | Path | Purpose |
 |---|---|---|
 | GET | `/` | Chat and voice web page |
-| GET | `/health` | Health check |
-| POST | `/chat` | Text message in, reply out (`message`, optional `conversation_id`) |
-| POST | `/voice-chat` | Audio file in, transcript + reply out |
-| POST | `/transcribe` | Audio file in, transcript out |
-| POST | `/dev/sign-in` | **Development only.** Sign in as a fictional patient, get a session token |
+| GET | `/health` | Liveness: the server is running |
+| GET | `/ready` | Readiness: checks PostgreSQL, Ollama and the knowledge base (503 if any is down) |
+| POST | `/api/chat` | Text message in, reply out (`message`, optional `conversation_id`) |
+| POST | `/api/voice-chat` | Audio file in, transcript + reply out |
+| POST | `/api/transcribe` | Audio file in, transcript out |
+| POST | `/api/dev/sign-in` | **Development only.** Sign in as a fictional patient, get a session token |
 | — | `/mcp/` | MCP server (streamable HTTP) |
+
+Every error has the same shape, and every response carries an `X-Request-ID` header that matches the server log:
+
+```json
+{"error": {"code": "service_unavailable", "message": "The assistant is unavailable right now. ...", "request_id": "3f2a..."}}
+```
 
 ### MCP tools
 
